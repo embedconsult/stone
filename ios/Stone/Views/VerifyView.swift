@@ -305,6 +305,7 @@ struct VerifyView: View {
         session.auto.append(await longThreadKeepsUp())
         session.auto.append(await hangIsLogged())
         session.auto.append(contentsOf: await appsRun())
+        session.auto.append(contentsOf: await syncsShowTruth())
 
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         let allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
@@ -416,6 +417,45 @@ struct VerifyView: View {
             outcome.detail = (result.code == 0 ? "" : "exit \(result.code) \(result.error.prefix(80)); ")
                 + "\(page.utf8.count) bytes in " + String(format: "%.2f", seconds) + " s"
                 + (saysHello ? "" : "; no \"WebAssembly runs in Stone\"")
+            outcomes.append(outcome)
+        }
+        return outcomes
+    }
+
+    /// Open hand check "Syncs show the truth" (1ab5b0c9cb), made automatic:
+    /// syncs each repo that has a server, as Sync All does, then checks the
+    /// record its status icon shows: written by this sync, success, with
+    /// the sent and received counts Fossil reported. Asked for on stone
+    /// forum 212c1ae20d: routine hand steps end (maintainer, Nov 19).
+    private func syncsShowTruth() async -> [VerifyOutcome] {
+        var outcomes: [VerifyOutcome] = []
+        for repo in store.repos where repo.remoteURL != nil {
+            var outcome = VerifyOutcome(name: "\(repo.name) syncs and its icon shows success with counts")
+            guard NetworkStatus.shared.online else {
+                outcome.passed = nil
+                outcome.detail = "offline"
+                outcomes.append(outcome)
+                continue
+            }
+            let started = Date()
+            let output = try? await store.sync(repo, trigger: .verify)
+            let record = store.syncRecords[repo.id]
+            let fresh = record.map { $0.finishedAt >= started && $0.trigger == .verify } ?? false
+            let counts = output.flatMap(RepoStore.parseArtifactCounts)
+            switch record?.status {
+            case .success(let sent, let received)? where fresh:
+                let match = counts.map { $0.sent == sent && $0.received == received } ?? false
+                outcome.passed = match
+                outcome.detail = "sent \(sent), received \(received) in "
+                    + String(format: "%.1f", Date().timeIntervalSince(started)) + " s"
+                    + (match ? "" : "; Fossil's output had no matching counts line")
+            case let status?:
+                outcome.passed = false
+                outcome.detail = fresh ? "\(status)" : "no record from this sync"
+            case nil:
+                outcome.passed = false
+                outcome.detail = "no record from this sync"
+            }
             outcomes.append(outcome)
         }
         return outcomes
