@@ -20,6 +20,12 @@ struct StoneApp: App {
     @Environment(\.openURL) private var openURL
 
     init() {
+        // Fossil's user, trust store and home, before anything can sync:
+        // a background task can launch Stone with no screen, so setting
+        // them when the first screen appeared left those syncs without a
+        // CA bundle ("Unable to verify SSL cert", stone forum 03cd8771ae).
+        // scripts/test-launch-setup.sh checks this stays here.
+        FossilEngine.configureProcess(user: UserDefaults.standard.string(forKey: "commitAuthor") ?? "stone")
         // Must happen before the app finishes launching -- BGTaskScheduler
         // throws at submit-time otherwise. `init()` runs before any scene
         // is presented, which is early enough.
@@ -41,20 +47,6 @@ struct StoneApp: App {
             // An overlay, not a ZStack sibling: it can never change the
             // layout underneath, so the keyboard still lifts the reply box.
             .overlay { BuildIdentityOverlay() }
-            .task {
-                await FossilEngine.shared.setUser(commitAuthor)
-                if let ca = Bundle.main.path(forResource: "cacert", ofType: "pem") {
-                    await FossilEngine.shared.setCACertificate(path: ca)
-                }
-                // iOS sets HOME to the read-only sandbox container root, so give
-                // Fossil a writable home for its global config DB (~/.fossil).
-                if let support = FileManager.default.urls(
-                    for: .applicationSupportDirectory, in: .userDomainMask).first {
-                    try? FileManager.default.createDirectory(
-                        at: support, withIntermediateDirectories: true)
-                    await FossilEngine.shared.setHome(path: support.path)
-                }
-            }
             .onChange(of: deepLinkRouter.pending) { _, destination in
                 guard let destination,
                       let repo = store.repos.first(where: { $0.id == destination.repoID })

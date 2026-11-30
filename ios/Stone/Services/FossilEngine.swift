@@ -74,6 +74,23 @@ actor FossilEngine {
         serverPort = nil
     }
 
+    /// Sets Fossil's user, its CA bundle (the bundled cacert.pem, as
+    /// SSL_CERT_FILE) and a writable FOSSIL_HOME, synchronously. Called once
+    /// from StoneApp.init(), before any sync can start, including one from
+    /// a background launch that never shows a screen.
+    nonisolated static func configureProcess(user: String) {
+        if !user.isEmpty { user.withCString { stone_fossil_set_user($0) } }
+        if let ca = Bundle.main.path(forResource: "cacert", ofType: "pem") {
+            ca.withCString { stone_fossil_set_ca_file($0) }
+        }
+        // iOS sets HOME to the read-only sandbox container root, so give
+        // Fossil a writable home for its global config DB (~/.fossil).
+        if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+            support.path.withCString { stone_fossil_set_home($0) }
+        }
+    }
+
     /// Set the identity Fossil attributes clone/commit/sync operations to.
     func setUser(_ user: String) {
         user.withCString { stone_fossil_set_user($0) }
