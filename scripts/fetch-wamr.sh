@@ -24,7 +24,7 @@ fi
 mkdir -p "${VENDOR_DIR}"
 if [[ ! -f "${TARBALL}" ]]; then
   echo "Downloading WAMR ${WAMR_VERSION} source..."
-  curl -fsSL --max-time 300 -o "${TARBALL}" "${URL}"
+  curl -fsSL --max-time 300 --retry 3 --retry-delay 5 -o "${TARBALL}" "${URL}"
 fi
 
 GOT="$( (shasum -a 256 "${TARBALL}" 2>/dev/null || sha256sum "${TARBALL}") | awk '{print $1}')"

@@ -28,7 +28,7 @@ mkdir -p "${VENDOR_DIR}"
 
 if [[ ! -f "${TARBALL}" ]]; then
   echo "Downloading LibreSSL ${LIBRESSL_VERSION} source..."
-  curl -fsSL --max-time 300 -o "${TARBALL}" "${URL}"
+  curl -fsSL --max-time 300 --retry 3 --retry-delay 5 -o "${TARBALL}" "${URL}"
 fi
 
 echo "Extracting into ${SRC_DIR}..."
