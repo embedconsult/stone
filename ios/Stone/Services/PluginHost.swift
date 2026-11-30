@@ -51,27 +51,19 @@ enum PluginHost {
         }
     }
 
-    /// One app: Apps/NAME/ in Stone's bundle. Either a bundled module
-    /// (`sha256` set) or, until one is bundled, a page on its project's
-    /// server (`remote`, a path under the project's address), which needs
-    /// the network and says so. When both are given the module wins, so
-    /// the same entry switches to the bundled app once it exists.
+    /// One bundled app: Apps/NAME/ in Stone's bundle.
     struct App: Identifiable, Hashable {
         let name: String
         let project: String
         let checkin: String
         let sha256: String
         let module: URL
-        let remote: String?
-        var isRemote: Bool { sha256.isEmpty }
         var id: String { name }
         var title: String { name.capitalized }
     }
 
-    /// Stone's apps, by name. release.txt holds "project NAME", and
-    /// "check-in HASH" with a sha256sum line for app.wasm, or "remote PATH"
-    /// (stone forum a12d40ff97: the Console is an app like any other).
-    /// scripts/test-apps.sh checks every release.txt at build time.
+    /// Stone's bundled apps, by name. release.txt holds "project NAME",
+    /// "check-in HASH" and a sha256sum line for app.wasm.
     static let apps: [App] = {
         guard let root = Bundle.main.url(forResource: "Apps", withExtension: nil),
               let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return [] }
@@ -80,38 +72,27 @@ enum PluginHost {
             guard let text = try? String(contentsOf: folder.appendingPathComponent("release.txt"), encoding: .utf8) else {
                 return nil
             }
-            var project = "", checkin = "", sha256 = "", remote: String?
+            var project = "", checkin = "", sha256 = ""
             for line in text.split(whereSeparator: \.isNewline) {
                 let parts = line.split(separator: " ").map(String.init)
                 guard parts.count == 2 else { continue }
                 switch parts[0] {
                 case "project": project = parts[1]
                 case "check-in": checkin = parts[1]
-                case "remote": remote = parts[1]
                 default: if parts[1] == "app.wasm" { sha256 = parts[0].lowercased() }
                 }
             }
-            guard !sha256.isEmpty || remote != nil else { return nil }
+            guard !sha256.isEmpty else { return nil }
             return App(name: name, project: project, checkin: checkin, sha256: sha256,
-                       module: folder.appendingPathComponent("app.wasm"), remote: remote)
+                       module: folder.appendingPathComponent("app.wasm"))
         }
     }()
 
     /// The app's module, or nil when its bytes don't match release.txt.
     static func module(_ app: App) -> [UInt8]? {
-        guard !app.isRemote, let data = try? Data(contentsOf: app.module) else { return nil }
+        guard let data = try? Data(contentsOf: app.module) else { return nil }
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         return digest == app.sha256 ? [UInt8](data) : nil
-    }
-
-    /// A remote app's page and the repo that signs in to it: its project's
-    /// repository on this phone, at its server's address plus `remote`.
-    @MainActor
-    static func remotePage(_ app: App, _ store: RepoStore) -> (repo: Repo, url: URL)? {
-        guard app.isRemote, let path = app.remote,
-              let repo = store.repos.first(where: { ($0.fileName as NSString).deletingPathExtension == app.project }),
-              let base = RemoteSiteView.siteURL(repo) else { return nil }
-        return (repo, base.appendingPathComponent(path))
     }
 
     /// The UserDefaults key of the app's switch (off until switched on).

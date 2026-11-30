@@ -1,2 +1,0 @@
-project ocx-console
-remote ext/ocx2-cgi/app/console

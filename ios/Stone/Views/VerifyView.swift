@@ -399,10 +399,7 @@ struct VerifyView: View {
             return [VerifyOutcome(name: "Bundled apps run", passed: false, detail: "no apps in this build")]
         }
         var outcomes: [VerifyOutcome] = []
-        for app in PluginHost.apps where app.isRemote {
-            outcomes.append(await remoteAppAnswers(app))
-        }
-        for app in PluginHost.apps where !app.isRemote {
+        for app in PluginHost.apps {
             var outcome = VerifyOutcome(name: "\(app.title) runs and shows its page within 5 s")
             guard let module = PluginHost.module(app) else {
                 outcome.passed = false
@@ -464,40 +461,6 @@ struct VerifyView: View {
         return outcomes
     }
 
-    /// A remote app (one whose release.txt says `remote PATH`, as the
-    /// Console's does until its app.wasm is bundled): its page on its
-    /// project's server answers, signed in as that repo's login, as the
-    /// Apps list's Open shows it (stone forum a12d40ff97).
-    private func remoteAppAnswers(_ app: PluginHost.App) async -> VerifyOutcome {
-        var outcome = VerifyOutcome(name: "\(app.title) is in Apps and its server page answers signed in")
-        guard let page = PluginHost.remotePage(app, store), let path = app.remote else {
-            outcome.passed = nil
-            outcome.detail = "\(app.project) isn't on this phone"
-            return outcome
-        }
-        guard NetworkStatus.shared.online else {
-            outcome.passed = nil
-            outcome.detail = "offline"
-            return outcome
-        }
-        guard let remote = page.repo.remoteURL, let password = CredentialStore.password(for: page.repo.id),
-              let session = RemoteSession(remoteURL: remote, password: password) else {
-            outcome.passed = false
-            outcome.detail = "\(page.repo.name) has no password, so the page can't sign in"
-            return outcome
-        }
-        do {
-            let data = try await session.get(path)
-            let text = String(decoding: data, as: UTF8.self)
-            // Not Fossil's login form: the page itself, signed in.
-            outcome.passed = text.contains("<") && !text.contains("type=\"password\"")
-            outcome.detail = "\(data.count) bytes from \(page.url.host ?? "the server")"
-        } catch {
-            outcome.passed = false
-            outcome.detail = error.localizedDescription
-        }
-        return outcome
-    }
     // MARK: Recording
 
     private func record() async {

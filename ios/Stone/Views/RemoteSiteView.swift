@@ -124,8 +124,6 @@ struct RemoteSiteView: View {
 struct SignedInPage: View {
     let repo: Repo
     let url: URL
-    /// The header; the repo's name when nil.
-    var title: String? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var ready = false
     @State private var shown: URL?
@@ -143,7 +141,7 @@ struct SignedInPage: View {
                     ProgressView("Signing in…")
                 }
             }
-            .navigationTitle(title ?? repo.name)
+            .navigationTitle(repo.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
