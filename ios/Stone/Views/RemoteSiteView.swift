@@ -104,13 +104,32 @@ struct RemoteSiteView: View {
 
     /// The web Console: ocx-console's app page, on the server of the
     /// phone's ocx-console clone (the repo whose remote ends in
-    /// /ocx-console), or nil when the phone has none.
-    static func consoleURL(in repos: [Repo]) -> URL? {
+    /// /ocx-console), or nil when the phone has none. Given the repo and
+    /// thread on screen, it opens on that same thread: the page reads
+    /// `?project=NAME&thread=ROOT` (ocx-console src/console/page.html),
+    /// NAME being the repository's name on the server. A repo on another
+    /// server isn't one of the Console's projects, so it opens plain.
+    /// Asked for on stone forum 157181b96b: "this isn't the thread I
+    /// opened the console on" (maintainer, ocx-console 1cf57544f7).
+    static func consoleURL(in repos: [Repo], project: Repo? = nil, thread: String? = nil) -> URL? {
         for repo in repos {
-            guard let base = siteURL(repo), base.lastPathComponent == "ocx-console" else { continue }
-            return base.appendingPathComponent("ext/ocx2-cgi/app/console")
+            guard let base = siteURL(repo), base.lastPathComponent == "ocx-console",
+                  var page = URLComponents(url: base.appendingPathComponent("ext/ocx2-cgi/app/console"),
+                                           resolvingAgainstBaseURL: false) else { continue }
+            if let project, let site = siteURL(project), site.host == base.host, site.port == base.port {
+                var items = [URLQueryItem(name: "project", value: site.lastPathComponent)]
+                if let thread { items.append(URLQueryItem(name: "thread", value: thread)) }
+                page.queryItems = items
+            }
+            return page.url
         }
         return nil
+    }
+
+    /// The repo of the phone's ocx-console clone, which signs in to the
+    /// web Console.
+    static func consoleRepo(in repos: [Repo]) -> Repo? {
+        repos.first { siteURL($0)?.lastPathComponent == "ocx-console" }
     }
 
     /// The repository on this phone whose server `url` is on: its address,
@@ -135,6 +154,8 @@ struct RemoteSiteView: View {
 struct SignedInPage: View {
     let repo: Repo
     let url: URL
+    /// The header; the repo's name when nil.
+    var title: String? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var ready = false
     @State private var shown: URL?
@@ -152,7 +173,7 @@ struct SignedInPage: View {
                     ProgressView("Signing in…")
                 }
             }
-            .navigationTitle(repo.name)
+            .navigationTitle(title ?? repo.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
