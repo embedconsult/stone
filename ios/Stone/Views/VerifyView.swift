@@ -306,7 +306,6 @@ struct VerifyView: View {
         session.auto.append(await hangIsLogged())
         session.auto.append(contentsOf: await appsRun())
         session.auto.append(contentsOf: await syncsShowTruth())
-        session.auto.append(await consoleOpensOnThread())
 
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         let allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
@@ -400,7 +399,10 @@ struct VerifyView: View {
             return [VerifyOutcome(name: "Bundled apps run", passed: false, detail: "no apps in this build")]
         }
         var outcomes: [VerifyOutcome] = []
-        for app in PluginHost.apps {
+        for app in PluginHost.apps where app.isRemote {
+            outcomes.append(await remoteAppAnswers(app))
+        }
+        for app in PluginHost.apps where !app.isRemote {
             var outcome = VerifyOutcome(name: "\(app.title) runs and shows its page within 5 s")
             guard let module = PluginHost.module(app) else {
                 outcome.passed = false
@@ -462,23 +464,15 @@ struct VerifyView: View {
         return outcomes
     }
 
-    /// Hand check "Console button" made specific and automatic: the
-    /// address the Web Console button opens, asked of the Console itself.
-    /// For the newest thread in a repo on the Console's server (another
-    /// project than ocx-console when the phone has one), the Console's own
-    /// /thread call, given the query the button's address carries, must
-    /// answer with that thread and include its newest post. The button's
-    /// old address carried no query, so the Console answered with its own
-    /// latest thread, and this check failed (maintainer, ocx-console
-    /// 1cf57544f7: "this isn't the thread I opened the console on"; stone
-    /// forum 157181b96b).
-    private func consoleOpensOnThread() async -> VerifyOutcome {
-        var outcome = VerifyOutcome(name: "Web Console opens on the thread you're in")
-        guard let console = RemoteSiteView.consoleRepo(in: store.repos), let remote = console.remoteURL,
-              let password = CredentialStore.password(for: console.id),
-              let session = RemoteSession(remoteURL: remote, password: password) else {
+    /// A remote app (one whose release.txt says `remote PATH`, as the
+    /// Console's does until its app.wasm is bundled): its page on its
+    /// project's server answers, signed in as that repo's login, as the
+    /// Apps list's Open shows it (stone forum a12d40ff97).
+    private func remoteAppAnswers(_ app: PluginHost.App) async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "\(app.title) is in Apps and its server page answers signed in")
+        guard let page = PluginHost.remotePage(app, store), let path = app.remote else {
             outcome.passed = nil
-            outcome.detail = "no ocx-console with a password on this phone"
+            outcome.detail = "\(app.project) isn't on this phone"
             return outcome
         }
         guard NetworkStatus.shared.online else {
@@ -486,48 +480,24 @@ struct VerifyView: View {
             outcome.detail = "offline"
             return outcome
         }
-        let candidates = store.repos.filter { $0.id != console.id } + [console]
-        var pick: (repo: Repo, url: URL, root: String, newest: String)?
-        for repo in candidates {
-            let path = store.fileURL(for: repo).path
-            let row = await Task.detached { () -> [String]? in
-                guard !FossilQuery.columns(path, table: "forumpost").isEmpty else { return nil }
-                return FossilQuery.rows(path, """
-                    SELECT r.uuid, n.uuid FROM forumpost g
-                    JOIN blob n ON n.rid = g.fpid JOIN blob r ON r.rid = g.froot
-                    ORDER BY g.fmtime DESC LIMIT 1
-                    """).first
-            }.value
-            guard let row, row.count == 2,
-                  let url = RemoteSiteView.consoleURL(in: store.repos, project: repo, thread: row[0]),
-                  url.query != nil else { continue }
-            pick = (repo, url, row[0], row[1])
-            break
-        }
-        guard let pick else {
-            outcome.passed = nil
-            outcome.detail = "no thread in a repo on the Console's server"
+        guard let remote = page.repo.remoteURL, let password = CredentialStore.password(for: page.repo.id),
+              let session = RemoteSession(remoteURL: remote, password: password) else {
+            outcome.passed = false
+            outcome.detail = "\(page.repo.name) has no password, so the page can't sign in"
             return outcome
         }
-        let query = URLComponents(url: pick.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         do {
-            let data = try await session.get("ext/ocx2-cgi/app/console/thread", query: query)
-            let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-            let shown = json?["thread"] as? String ?? ""
-            let posts = (json?["posts"] as? [[String: Any]] ?? []).compactMap { $0["uuid"] as? String }
-            let sameThread = shown == pick.root
-            let hasNewest = posts.contains { $0.hasPrefix(pick.newest) || pick.newest.hasPrefix($0) }
-            outcome.passed = sameThread && hasNewest
-            outcome.detail = "\(pick.repo.name), thread \(pick.root.prefix(10)): the Console shows "
-                + (shown.isEmpty ? "no thread" : "thread \(shown.prefix(10))")
-                + (sameThread && !hasNewest ? ", without its newest post \(pick.newest.prefix(10))" : "")
+            let data = try await session.get(path)
+            let text = String(decoding: data, as: UTF8.self)
+            // Not Fossil's login form: the page itself, signed in.
+            outcome.passed = text.contains("<") && !text.contains("type=\"password\"")
+            outcome.detail = "\(data.count) bytes from \(page.url.host ?? "the server")"
         } catch {
             outcome.passed = false
-            outcome.detail = "the Console's /thread call failed: \(error.localizedDescription)"
+            outcome.detail = error.localizedDescription
         }
         return outcome
     }
-
     // MARK: Recording
 
     private func record() async {

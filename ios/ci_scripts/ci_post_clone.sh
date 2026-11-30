@@ -8,6 +8,7 @@ scripts/build-libressl-ios.sh
 scripts/fetch-wamr.sh
 scripts/fetch-cacert.sh
 scripts/test-launch-setup.sh
+scripts/test-apps.sh
 scripts/test-fetch-apps.sh
 scripts/fetch-apps.sh
 scripts/build-fossil-xcframework.sh
