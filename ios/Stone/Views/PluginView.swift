@@ -61,6 +61,9 @@ private struct AppRow: View {
     let app: PluginHost.App
     let repoHere: Bool
     @AppStorage private var on: Bool
+    @EnvironmentObject private var store: RepoStore
+    @ObservedObject private var network = NetworkStatus.shared
+    @State private var openRemote = false
 
     init(app: PluginHost.App, repoHere: Bool) {
         self.app = app
@@ -73,18 +76,31 @@ private struct AppRow: View {
             Toggle(isOn: $on) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(app.title).font(.headline)
-                    Text("\(app.project), check-in \(String(app.checkin.prefix(10)))")
+                    Text(app.isRemote ? "\(app.project), on the server: needs a network connection"
+                                      : "\(app.project), check-in \(String(app.checkin.prefix(10)))")
                         .font(.caption).foregroundStyle(.secondary)
                     Text(repoHere ? "Its repository is on this phone" : "Its repository isn't on this phone")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if on {
+            if on && app.isRemote {
+                Button {
+                    openRemote = true
+                } label: {
+                    Label("Open \(app.title) on the server", systemImage: "globe")
+                }
+                .disabled(!network.online || PluginHost.remotePage(app, store) == nil)
+            } else if on {
                 NavigationLink {
                     PluginView(app: app)
                 } label: {
                     Label("Open \(app.title)", systemImage: "puzzlepiece")
                 }
+            }
+        }
+        .sheet(isPresented: $openRemote) {
+            if let page = PluginHost.remotePage(app, store) {
+                SignedInPage(repo: page.repo, url: page.url, title: "\(app.title), on the server")
             }
         }
     }

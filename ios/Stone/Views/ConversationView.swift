@@ -189,24 +189,6 @@ struct ConversationView: View {
                     .accessibilityLabel("Ask for an update")
                 }
             }
-            // The real web Console, signed in, in Stone's web view, on this
-            // same thread: one surface common to the app and the web
-            // (maintainer, ocx-console forum eb6dfd56a1). It's the server's
-            // page, so it says so and needs the network, until the bundled
-            // Console replaces it (stone forum 157181b96b).
-            if let console = RemoteSiteView.consoleURL(in: store.repos, project: repo,
-                                                       thread: id.kind == .thread ? id.key : nil) {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        openedLink = OpenedLink(url: console, title: Self.webConsoleTitle)
-                    } label: {
-                        Label("Web Console", systemImage: "globe")
-                            .labelStyle(.titleAndIcon)
-                    }
-                    .disabled(!network.online)
-                    .accessibilityLabel(network.online ? "Web Console, on the server" : "Web Console needs a network connection")
-                }
-            }
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 1) {
                     Text(title).font(.headline).lineLimit(1)
@@ -247,7 +229,7 @@ struct ConversationView: View {
             // signed in; any other in Safari's view.
             if let site = RemoteSiteView.repo(for: link.url, in: store.repos),
                CredentialStore.password(for: site.id) != nil {
-                SignedInPage(repo: site, url: link.url, title: link.title)
+                SignedInPage(repo: site, url: link.url)
             } else {
                 SafariView(url: link.url).ignoresSafeArea()
             }
@@ -384,9 +366,6 @@ struct ConversationView: View {
             errorText = error.localizedDescription
         }
     }
-
-    /// The web Console's header: it's the server's page, not Stone's own.
-    static let webConsoleTitle = "Web Console, on the server"
 
     /// What the update button posts: a plain request the session answers
     /// in a few lines (maintainer, ocx-console forum 02c912ba6c: "asking
@@ -725,8 +704,6 @@ private struct ReplyBox: View {
 
 private struct OpenedLink: Identifiable {
     let url: URL
-    /// The signed-in page's header, when not the repo's name.
-    var title: String? = nil
     var id: String { url.absoluteString }
 }
 
