@@ -102,6 +102,17 @@ struct RemoteSiteView: View {
         await RemoteSiteWebView.shareCookie(cookie)
     }
 
+    /// The web Console: ocx-console's app page, on the server of the
+    /// phone's ocx-console clone (the repo whose remote ends in
+    /// /ocx-console), or nil when the phone has none.
+    static func consoleURL(in repos: [Repo]) -> URL? {
+        for repo in repos {
+            guard let base = siteURL(repo), base.lastPathComponent == "ocx-console" else { continue }
+            return base.appendingPathComponent("ext/ocx2-cgi/app/console")
+        }
+        return nil
+    }
+
     /// The repository on this phone whose server `url` is on: its address,
     /// without the login, starts the link's. The longest match wins, so
     /// two repositories on one host each get their own links.

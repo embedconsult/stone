@@ -189,6 +189,19 @@ struct ConversationView: View {
                     .accessibilityLabel("Ask for an update")
                 }
             }
+            // The real web Console, signed in, in Stone's web view: one
+            // surface common to the app and the web, so the two stay
+            // aligned (maintainer, ocx-console forum eb6dfd56a1).
+            if let console = RemoteSiteView.consoleURL(in: store.repos) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        openedLink = OpenedLink(url: console)
+                    } label: {
+                        Image(systemName: "macwindow")
+                    }
+                    .accessibilityLabel("Console")
+                }
+            }
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 1) {
                     Text(title).font(.headline).lineLimit(1)
