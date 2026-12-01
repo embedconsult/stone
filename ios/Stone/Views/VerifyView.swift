@@ -408,6 +408,7 @@ struct VerifyView: View {
                 continue
             }
             let context = PluginHost.context(app, store)
+            outcomes.append(projectFound(app, context))
             let started = Date()
             let result = await PluginHost.run(module, context, method: "GET", query: "", body: Data(), contentType: "")
             let seconds = Date().timeIntervalSince(started)
@@ -420,6 +421,25 @@ struct VerifyView: View {
             outcomes.append(outcome)
         }
         return outcomes
+    }
+
+    /// An app's run reaches its project's repository when the phone has a
+    /// clone of it: the clone whose server address ends in the project's
+    /// name. Fails when such a clone exists but the run doesn't get it, as
+    /// when Stone matched on file names ("Stone-1a2b3c4d").
+    private func projectFound(_ app: PluginHost.App, _ context: PluginHost.Context) -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "\(app.title) finds its project, \(app.project), on this phone")
+        let cloned = store.repos.contains {
+            ($0.remoteURL.flatMap(URL.init(string:))?.lastPathComponent ?? "") == app.project
+        }
+        guard cloned else {
+            outcome.passed = nil
+            outcome.detail = "no clone of \(app.project) on this phone"
+            return outcome
+        }
+        outcome.passed = context.home?.name == app.project
+        outcome.detail = context.home.map { "\($0.name), signed in as \($0.login)" } ?? "the run didn't get its repository"
+        return outcome
     }
 
     /// Open hand check "Syncs show the truth" (1ab5b0c9cb), made automatic:
