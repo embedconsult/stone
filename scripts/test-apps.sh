@@ -39,4 +39,12 @@ for dir in "$APPS"/*/; do
 done
 special=$(find "$ROOT/ios/Stone" -name '*.swift' -exec grep -l -e 'ocx2-cgi/app/console' -e 'consoleURL' -e 'remotePage' {} + || true)
 [ -z "$special" ] || fail "an app is a server page in a screen: $special"
+# An app's project is matched to a phone clone by PluginHost.projectName
+# (the last part of the clone's server address), never by its file name:
+# Stone names files "Console-1a2b3c4d.fossil", so "ocx-console" never
+# matched, and Apps said "Its repository isn't on this phone" beside a
+# synced ocx-console clone (maintainer, ocx-console forum 5a5c5b9cba).
+byfile=$(find "$ROOT/ios/Stone" -name '*.swift' -exec grep -n -e '[=!]= app\.project' -e 'app\.project [=!]=' {} + \
+  | grep 'fileName' | grep -v 'projectName(' || true)
+[ -z "$byfile" ] || fail "an app's project is matched by file name: $byfile"
 echo "ok: $count apps, each a local module declared in Apps; no screen special to one app"
