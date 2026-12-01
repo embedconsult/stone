@@ -48,7 +48,7 @@ struct AppsView: View {
             }
             ForEach(PluginHost.apps) { app in
                 AppRow(app: app, repoHere: store.repos.contains {
-                    ($0.fileName as NSString).deletingPathExtension == app.project
+                    PluginHost.projectName(remoteURL: $0.remoteURL, fileName: $0.fileName) == app.project
                 })
             }
         }
