@@ -101,9 +101,21 @@ enum PluginHost {
     /// Plugin runs happen here, one at a time, off the main thread.
     static let queue = DispatchQueue(label: "org.beagleboard.stone.plugins")
 
+    /// A repo's project name: the last part of its server address (the
+    /// name apps and their release.txt use, such as "ocx-console"), or its
+    /// file's name when it has no server. Matching on the file name never
+    /// found a clone, since Stone names files "Name-1a2b3c4d.fossil".
+    nonisolated static func projectName(remoteURL: String?, fileName: String) -> String {
+        if let remoteURL, let url = URL(string: remoteURL) {
+            let last = (url.lastPathComponent as NSString).deletingPathExtension
+            if !last.isEmpty && last != "/" { return last }
+        }
+        return (fileName as NSString).deletingPathExtension
+    }
+
     @MainActor
     static func place(_ repo: Repo, _ store: RepoStore) -> Place {
-        Place(name: (repo.fileName as NSString).deletingPathExtension,
+        Place(name: projectName(remoteURL: repo.remoteURL, fileName: repo.fileName),
               path: store.fileURL(for: repo).path,
               login: ConversationStore.login(for: repo))
     }
