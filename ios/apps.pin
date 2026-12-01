@@ -13,5 +13,6 @@
 #   module     HTTPS address of app.wasm
 #   inventory  HTTPS address of the release's file list (release.txt)
 #
-# The download addresses and access are still to be agreed with OCX, so
-# no app is pinned yet. Hello stays in ios/Stone/Apps/hello, in source.
+# Hello stays in ios/Stone/Apps/hello, in source.
+# The Console: ocx-console's public wasm release (stone forum a12d40ff97).
+console ocx-console fff17f36f2c943e0ec1439e9b6b671b01a976e6dc0a9927b8bfa4e267e37679c 0d4cfc036c3deb9be8529089d6c928acc9a6e1384c373c4fd6d36fbce0a41c8e https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/fff17f36f2c9/app.wasm https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/fff17f36f2c9/release.txt

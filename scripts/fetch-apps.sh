@@ -34,7 +34,17 @@ while read -r name project checkin sum module inventory extra; do
   [ "$got" = "$sum" ] || fail "$name: app.wasm is $got, the pin says $sum"
   grep -Eq "^$sum[[:space:]]+\*?(.*/)?app\.wasm\$" "$work/inventory" \
     || fail "$name: the inventory doesn't list $sum for app.wasm"
-  grep -Fq "$checkin" "$work/inventory" || fail "$name: the inventory doesn't name check-in $checkin"
+  # The check-in is named in the inventory, or by the release folder both
+  # files sit in (OCX's wasm/NAME/CHECKIN12/), a prefix of the pinned hash.
+  folder=$(basename "$(dirname "$module")")
+  ifolder=$(basename "$(dirname "$inventory")")
+  if ! grep -Fq "$checkin" "$work/inventory"; then
+    case "$checkin" in
+      "$folder"*) [ "$folder" = "$ifolder" ] && [ ${#folder} -ge 12 ] \
+        || fail "$name: the inventory doesn't name check-in $checkin" ;;
+      *) fail "$name: the inventory doesn't name check-in $checkin" ;;
+    esac
+  fi
   mkdir -p "$apps/$name"
   cp "$work/app.wasm" "$apps/$name/app.wasm"
   printf 'project %s\ncheck-in %s\n%s  app.wasm\n' "$project" "$checkin" "$sum" > "$apps/$name/release.txt"

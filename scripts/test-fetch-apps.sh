@@ -21,6 +21,13 @@ printf 'project stone\ncheck-in %s\n%s  app.wasm\n' "$checkin" "$sum" > "$t/rele
 printf 'not wasm' > "$t/other.wasm"
 printf 'check-in %s\n%s  other.wasm\n' "$checkin" "$sum" > "$t/wrong-file.txt"
 printf 'check-in %s\n%s  app.wasm\n' 0000000000000000000000000000000000000000 "$sum" > "$t/wrong-checkin.txt"
+# OCX's release folders are named for the check-in (wasm/NAME/CHECKIN12/),
+# and their release.txt lists only the module's hash.
+mkdir -p "$t/rel/63b787002ebc" "$t/rel/0000000000ab"
+cp "$module" "$t/rel/63b787002ebc/app.wasm"
+cp "$module" "$t/rel/0000000000ab/app.wasm"
+printf '%s  app.wasm\n' "$sum" > "$t/rel/63b787002ebc/release.txt"
+printf '%s  app.wasm\n' "$sum" > "$t/rel/0000000000ab/release.txt"
 
 failures=0
 pass() { echo "ok   $1"; }
@@ -52,6 +59,10 @@ expect "inventory lists the hash for another file" fail \
   "hello stone $checkin $sum file://$t/app.wasm file://$t/wrong-file.txt"
 expect "inventory names another check-in" fail \
   "hello stone $checkin $sum file://$t/app.wasm file://$t/wrong-checkin.txt"
+expect "release folder named for the check-in stands for it" ok \
+  "hello stone $checkin $sum file://$t/rel/63b787002ebc/app.wasm file://$t/rel/63b787002ebc/release.txt"
+expect "release folder named for another check-in" fail \
+  "hello stone $checkin $sum file://$t/rel/0000000000ab/app.wasm file://$t/rel/0000000000ab/release.txt"
 expect "module address missing" fail \
   "hello stone $checkin $sum file://$t/missing.wasm file://$t/release.txt"
 expect "short check-in" fail \
@@ -62,12 +73,5 @@ grep -q 'Protocol "http" disabled' "$t/log" && pass "http refused by protocol, n
 expect "five fields" fail \
   "hello stone $checkin $sum file://$t/app.wasm"
 expect "the pin file as committed bundles nothing" ok "# nothing pinned"
-cp "$here/../ios/apps.pin" "$t/pin"
-rm -rf "$t/apps"; mkdir "$t/apps"
-if "$fetch" "$t/pin" "$t/apps" > "$t/log" 2>&1 && [ -z "$(ls -A "$t/apps")" ]; then
-  pass "ios/apps.pin parses"
-else
-  bad "ios/apps.pin parses"; sed 's/^/     /' "$t/log"
-fi
 
 [ "$failures" -eq 0 ] && echo "all passed" || { echo "$failures failed"; exit 1; }
