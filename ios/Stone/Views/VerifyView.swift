@@ -414,11 +414,16 @@ struct VerifyView: View {
             let result = await PluginHost.run(module, context, method: "GET", query: "", body: Data(), contentType: "")
             let seconds = Date().timeIntervalSince(started)
             let page = result.body
+            let status = PluginSchemeHandler.response(result).0
             let saysHello = app.name != "hello" || page.contains("WebAssembly runs in Stone")
-            outcome.passed = result.code == 0 && !page.isEmpty && saysHello && seconds < 5
-            outcome.detail = (result.code == 0 ? "" : "exit \(result.code) \(result.error.prefix(80)); ")
-                + "\(page.utf8.count) bytes in " + String(format: "%.2f", seconds) + " s"
-                + (saysHello ? "" : "; no \"WebAssembly runs in Stone\"")
+            // A 4xx or 5xx page is the app refusing or failing, even at exit 0:
+            // the Console's 404 "serves only the ocx-console repository" passed.
+            outcome.passed = result.code == 0 && status < 400 && !page.isEmpty && saysHello && seconds < 5
+            var detail = result.code == 0 ? "" : "exit \(result.code) \(result.error.prefix(80)); "
+            if status >= 400 { detail += "status \(status): \(page.prefix(80)); " }
+            detail += "\(page.utf8.count) bytes in " + String(format: "%.2f", seconds) + " s"
+            if !saysHello { detail += "; no \"WebAssembly runs in Stone\"" }
+            outcome.detail = detail
             outcomes.append(outcome)
         }
         return outcomes
