@@ -412,6 +412,7 @@ struct VerifyView: View {
             outcomes.append(sameNameDoesNotStandIn(app))
             outcomes.append(fossilEnvironment(app, context))
             outcomes.append(await chatWaitAnswers(app, context))
+            outcomes.append(projectsGiveAddresses(app, context))
             let started = Date()
             let result = await PluginHost.run(module, context, method: "GET", query: "", body: Data(), contentType: "")
             let seconds = Date().timeIntervalSince(started)
@@ -497,6 +498,23 @@ struct VerifyView: View {
         let msgid = msgs.last?["msgid"] as? Int ?? 0
         outcome.passed = msgid > 0
         outcome.detail = msgid > 0 ? "msgid \(msgid)" : String(decoding: data, as: UTF8.self).prefix(80).description
+        return outcome
+    }
+
+    /// The `projects` reply gives each repository with a server its web
+    /// address and project code, beside the old "names".
+    private func projectsGiveAddresses(_ app: PluginHost.App, _ context: PluginHost.Context) -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "\(app.title)'s projects call gives each repository's server address")
+        let reply = PluginHost.projects(context)
+        let entries = reply["projects"] as? [[String: Any]] ?? []
+        let all = (context.home.map { [$0] } ?? []) + context.others
+        let served = all.filter { !$0.url.isEmpty }
+        let wrong = served.filter { place in
+            !entries.contains { ($0["name"] as? String) == place.name && ($0["url"] as? String) == place.url
+                && ($0["project_code"] as? String) == place.code }
+        }
+        outcome.passed = (reply["names"] as? [String])?.count == all.count && entries.count == all.count && wrong.isEmpty
+        outcome.detail = wrong.isEmpty ? "\(served.count) of \(all.count) with an address" : "wrong for " + wrong.map(\.name).joined(separator: ", ")
         return outcome
     }
 
