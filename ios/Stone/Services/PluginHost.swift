@@ -192,7 +192,7 @@ enum PluginHost {
         switch call {
         case "fossil": reply = fossil(fields, host)
         case "query": reply = query(fields, host)
-        case "projects": reply = ["names": (host.home.map { [$0.name] } ?? []) + host.others.map(\.name)]
+        case "projects": reply = projects(host)
         case "fetch": reply = fetch(fields)
         case "media": reply = media(fields)
         default: return nil
@@ -201,6 +201,19 @@ enum PluginHost {
         return strdup(String(decoding: data, as: UTF8.self))
     }
 
+    /// The `projects` reply: "names" as before, and "projects", each with
+    /// its label, project code and "web_url" (its web address without
+    /// credentials, null with no server), as the host API names them, so
+    /// an app links to another project's pages on that project's own server
+    /// (stone forum a12d40ff97).
+    static func projects(_ host: Context) -> [String: Any] {
+        let all = (host.home.map { [$0] } ?? []) + host.others
+        let entries: [[String: Any]] = all.map { place in
+            let web: Any = place.url.isEmpty ? (NSNull() as Any) : (place.url as Any)
+            return ["name": place.name, "project_code": place.code, "web_url": web]
+        }
+        return ["names": all.map(\.name), "projects": entries]
+    }
     private static func fossil(_ fields: [String: Any], _ host: Context) -> [String: Any] {
         guard let place = host.place(fields["repository"] as? String) else {
             return ["status": 1, "output": "", "error": "This phone doesn't carry that repository."]
