@@ -202,15 +202,15 @@ enum PluginHost {
     }
 
     /// The `projects` reply: "names" as before, and "projects", each with
-    /// its label, project code and, when it has a server, "url" (its web
-    /// address without credentials), so an app links to another project's
-    /// pages on that project's own server (stone forum a12d40ff97).
+    /// its label, project code and "web_url" (its web address without
+    /// credentials, null with no server), as the host API names them, so
+    /// an app links to another project's pages on that project's own server
+    /// (stone forum a12d40ff97).
     static func projects(_ host: Context) -> [String: Any] {
         let all = (host.home.map { [$0] } ?? []) + host.others
         let entries: [[String: Any]] = all.map { place in
-            var entry: [String: Any] = ["name": place.name, "project_code": place.code]
-            if !place.url.isEmpty { entry["url"] = place.url }
-            return entry
+            let web: Any = place.url.isEmpty ? (NSNull() as Any) : (place.url as Any)
+            return ["name": place.name, "project_code": place.code, "web_url": web]
         }
         return ["names": all.map(\.name), "projects": entries]
     }

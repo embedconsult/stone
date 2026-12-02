@@ -510,7 +510,7 @@ struct VerifyView: View {
         let all = (context.home.map { [$0] } ?? []) + context.others
         let served = all.filter { !$0.url.isEmpty }
         let wrong = served.filter { place in
-            !entries.contains { ($0["name"] as? String) == place.name && ($0["url"] as? String) == place.url
+            !entries.contains { ($0["name"] as? String) == place.name && ($0["web_url"] as? String) == place.url
                 && ($0["project_code"] as? String) == place.code }
         }
         outcome.passed = (reply["names"] as? [String])?.count == all.count && entries.count == all.count && wrong.isEmpty
