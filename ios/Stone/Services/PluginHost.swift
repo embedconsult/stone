@@ -197,6 +197,16 @@ enum PluginHost {
             }
         }
         defer { if let file { try? FileManager.default.removeItem(at: file) } }
+        if let input = fields["input"] as? String, !input.isEmpty {
+            // Stone runs Fossil in process, with no stdin: a `fossil sql`
+            // script becomes the SQL shell's arguments. Dropping it gave the
+            // Console an empty project code and its 404 "serves only the
+            // ocx-console repository" (ocx-console forum dc5df762b2).
+            guard args.first == "sql" else {
+                return ["status": 1, "output": "", "error": "Stone takes input only for fossil sql."]
+            }
+            args += sqlArguments(input)
+        }
         if let problem = ensureUser(place) {
             return ["status": 1, "output": "", "error": problem]
         }
@@ -207,6 +217,22 @@ enum PluginHost {
 
     /// -U needs the login in the clone's own user table; adding it there is
     /// local only (the user table doesn't sync).
+    /// A SQL shell script as shell arguments, which it runs in order: each
+    /// dot-command line alone, and the SQL lines between them joined.
+    static func sqlArguments(_ script: String) -> [String] {
+        var out: [String] = []
+        var sql: [String] = []
+        func flush() {
+            let text = sql.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { out.append(text) }
+            sql = []
+        }
+        for line in script.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
+            if line.hasPrefix(".") { flush(); out.append(line.trimmingCharacters(in: .whitespaces)) } else { sql.append(line) }
+        }
+        flush()
+        return out
+    }
     private static func ensureUser(_ place: Place) -> String? {
         guard FossilQuery.rows(place.path, "SELECT 1 FROM user WHERE login = \(FossilQuery.quote(place.login))").isEmpty else {
             return nil
