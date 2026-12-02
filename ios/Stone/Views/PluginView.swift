@@ -109,6 +109,22 @@ final class PluginSchemeHandler: NSObject, WKURLSchemeHandler {
         let body = request.httpBody ?? request.httpBodyStream.map(Self.read) ?? Data()
         let type = request.value(forHTTPHeaderField: "Content-Type") ?? ""
         let id = ObjectIdentifier(task)
+        if method == "GET", url.path.hasSuffix("/chat-poll") {
+            let label = url.path.dropLast("/chat-poll".count).split(separator: "/").last.map(String.init)
+            let place: PluginHost.Place? = label == nil ? context.home : context.place(label)
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let after = items.first(where: { $0.name == "name" })?.value.flatMap { Int($0) } ?? -1
+            Task { @MainActor in
+                let page = await Self.chatPoll(place, after: after)
+                guard !stopped.contains(id) else { return }
+                let response = HTTPURLResponse(url: url, statusCode: place == nil ? 404 : 200, httpVersion: "HTTP/1.1",
+                                               headerFields: ["Content-Type": "application/json", "Content-Length": String(page.count)])!
+                task.didReceive(response)
+                task.didReceive(page)
+                task.didFinish()
+            }
+            return
+        }
         Task { @MainActor in
             let result = await PluginHost.run(module, context, method: method, path: url.path, query: url.query ?? "",
                                               body: body, contentType: type)
@@ -125,6 +141,34 @@ final class PluginSchemeHandler: NSObject, WKURLSchemeHandler {
         stopped.insert(ObjectIdentifier(task))
     }
 
+    /// The page's /chat-poll (or /PROJECT/chat-poll) wait, answered by
+    /// Stone in Fossil's reply shape, since the page waits on it as on the
+    /// server (stone forum a12d40ff97). Fossil doesn't sync chat to clones,
+    /// so on the phone the event is the clone changing: msgid is the
+    /// clone's newest artifact (max rid). With name < 0 it answers at once;
+    /// otherwise when a sync leaves a newer artifact, waking on each
+    /// finished sync (never a timer), or with no messages after 60 s.
+    static func chatPoll(_ place: PluginHost.Place?, after: Int) async -> Data {
+        guard let place else { return Data("{\"msgs\":[]}".utf8) }
+        let deadline = Date().addingTimeInterval(60)
+        while true {
+            let newest = Int(FossilQuery.rows(place.path, "SELECT max(rid) FROM blob").first?.first ?? "") ?? 0
+            if after < 0 || newest > after {
+                let msg = "{\"msgid\":\(newest),\"xfrom\":\"stone\",\"xmsg\":\"\(place.name) changed\"}"
+                return Data("{\"msgs\":[\(msg)]}".utf8)
+            }
+            let left = deadline.timeIntervalSinceNow
+            if left <= 0 { return Data("{\"msgs\":[]}".utf8) }
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    for await _ in NotificationCenter.default.notifications(named: RepoStore.syncFinished) { return }
+                }
+                group.addTask { try? await Task.sleep(nanoseconds: UInt64(left * 1_000_000_000)) }
+                await group.next()
+                group.cancelAll()
+            }
+        }
+    }
     private static func read(_ stream: InputStream) -> Data {
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 16 * 1024)
