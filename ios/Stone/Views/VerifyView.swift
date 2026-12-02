@@ -304,6 +304,7 @@ struct VerifyView: View {
 
         session.auto.append(await longThreadKeepsUp())
         session.auto.append(await hangIsLogged())
+        session.auto.append(await stalledSyncEnds())
         session.auto.append(contentsOf: await appsRun())
         session.auto.append(contentsOf: await syncsShowTruth())
 
@@ -384,6 +385,46 @@ struct VerifyView: View {
         outcome.passed = stopped && ended != nil
         outcome.detail = !stopped ? "no entry was written for the freeze"
             : ended.map { $0.components(separatedBy: ": ").last ?? "" } ?? "the entry has no end line"
+        return outcome
+    }
+
+    /// The stuck syncs of forum bf03cfb54e, made automatic: a sync against
+    /// a server that takes the connection and never answers ends at the
+    /// bridge's idle limit (3 s here, 60 s for real syncs), shows as a
+    /// failure saying why, and is noted in the Hang Log.
+    private func stalledSyncEnds() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "A sync whose server never answers ends within 10 s and is noted in the Hang Log")
+        var port: Int32 = 0
+        let fd = stone_fossil_silent_listener(&port)
+        guard fd >= 0 else {
+            outcome.passed = false
+            outcome.detail = "couldn't open a server that never answers"
+            return outcome
+        }
+        defer { close(fd) }
+        let repo = FileManager.default.temporaryDirectory
+            .appendingPathComponent("verify-stall-\(UUID().uuidString).fossil").path
+        defer { try? FileManager.default.removeItem(atPath: repo) }
+        _ = await FossilEngine.shared.run(["init", repo])
+        let before = HangLog.shared.text()
+        let started = Date()
+        let result = await FossilEngine.shared.run(["sync", "http://stone:x@127.0.0.1:\(port)/", "-R", repo], idleLimit: 3)
+        let seconds = Date().timeIntervalSince(started)
+        RepoStore.logStall("sync of Verify's silent server", result)
+        let after = HangLog.shared.text()
+        let added = after.hasPrefix(before) ? String(after.dropFirst(before.count)) : after
+        var shownWithReason = false
+        // A sync with no round-trip fails in RepoStore.runSync, whose
+        // error RepoStore.status(for:) turns into what the icon shows.
+        let failed = !result.succeeded || RepoStore.detectConnectionFailure(result.output) != nil
+        if failed, case .failure(let reason) = RepoStore.status(for: RepoStore.StoreError.fossil(result.output)) {
+            shownWithReason = reason.hasPrefix("Stone ended this sync:")
+        }
+        outcome.passed = seconds < 10 && shownWithReason
+            && added.contains("Verify's silent server")
+        var detail = String(format: "%.1f s: ", seconds)
+        detail += RepoStore.detectStall(result.output) ?? ("no stall line; " + String(result.output.suffix(80)))
+        outcome.detail = detail
         return outcome
     }
 

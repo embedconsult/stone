@@ -21,6 +21,8 @@ final class HangLog: @unchecked Sendable {
     private static let keptLines = 400
 
     private let lock = NSLock()
+    /// Entries come from the watchdog's thread and from `fault`.
+    private let fileLock = NSLock()
     private var recent: [String] = []
     private var watching = false
     /// Changes each time Stone comes to the front, so a check that spanned
@@ -53,6 +55,16 @@ final class HangLog: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         recent.append(line)
         if recent.count > Self.recentCount { recent.removeFirst(recent.count - Self.recentCount) }
+    }
+
+    /// Writes an entry now for a fault that isn't a freeze, such as a sync
+    /// the bridge ended because no data came (forum bf03cfb54e: stuck syncs
+    /// left no entry, since the screen kept answering). Written whether or
+    /// not Stone is in front.
+    static func fault(_ what: String) {
+        let recent = shared.current().recent
+        shared.append("\(stamp.string(from: Date())): \(what) Just before: "
+                      + (recent.isEmpty ? "nothing noted" : recent.joined(separator: "; ")))
     }
 
     /// Stone came to the front (true) or left it (false).
@@ -117,6 +129,7 @@ final class HangLog: @unchecked Sendable {
 
     private func append(_ line: String) {
         guard let fileURL, let data = (line + "\n").data(using: .utf8) else { return }
+        fileLock.lock(); defer { fileLock.unlock() }
         try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(),
                                                  withIntermediateDirectories: true)
         if let handle = try? FileHandle(forWritingTo: fileURL) {

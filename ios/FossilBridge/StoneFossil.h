@@ -34,6 +34,16 @@ extern "C" {
 int stone_fossil_run(int argc, const char *const argv[], char **out_text);
 
 /*
+ * stone_fossil_run, with this run's own stall limit: a sync, pull, push,
+ * clone or configuration command whose connection moves no data for
+ * idle_seconds is ended, and its output gets a line starting
+ * "Stone ended this sync:" (forum bf03cfb54e). stone_fossil_run uses the
+ * default of 60 s (idle_seconds <= 0). Verify This Build passes 3.
+ */
+int stone_fossil_run_idle(int argc, const char *const argv[], char **out_text,
+                          int idle_seconds);
+
+/*
  * Set the user identity Fossil uses to attribute clone/commit/sync operations.
  * Overrides the built-in default ("stone"). Pass a non-empty, NUL-terminated
  * name. Safe to call at any time; takes effect on the next Fossil invocation.
@@ -141,6 +151,14 @@ int stone_fossil_query(const char *repo_path, const char *sql, char **out_text);
 int stone_fossil_card(const char *const repo_paths[], int repo_count, const char *project,
                       const char *name, const char *definition_json, const char *viewer,
                       const char *now, char **out_json);
+
+/*
+ * Open a server that never answers, for Verify This Build's stalled-sync
+ * check (forum bf03cfb54e): a loopback socket that listens and never
+ * accepts, so a sync's request is taken and no reply ever comes. Sets
+ * *out_port and returns the socket, which the caller close()s, or -1.
+ */
+int stone_fossil_silent_listener(int *out_port);
 
 #ifdef __cplusplus
 }
