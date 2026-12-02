@@ -16,9 +16,11 @@ sha256() {
 }
 sum=$(sha256 "$module")
 checkin=63b787002ebcb67be940cee22096c28b4a610979
+code=958b5706a6354d88fb80cc0629bb9d66683dda6f
 cp "$module" "$t/app.wasm"
 printf 'project stone\ncheck-in %s\n%s  app.wasm\n' "$checkin" "$sum" > "$t/release.txt"
 printf 'not wasm' > "$t/other.wasm"
+printf 'project-code %s\ncheck-in %s\n%s  app.wasm\n' 0000000000000000000000000000000000000000 "$checkin" "$sum" > "$t/wrong-code.txt"
 printf 'check-in %s\n%s  other.wasm\n' "$checkin" "$sum" > "$t/wrong-file.txt"
 printf 'check-in %s\n%s  app.wasm\n' 0000000000000000000000000000000000000000 "$sum" > "$t/wrong-checkin.txt"
 # OCX's release folders are named for the check-in (wasm/NAME/CHECKIN12/),
@@ -44,34 +46,39 @@ expect() {
 }
 
 expect "matching pin bundles the app" ok \
-  "hello stone $checkin $sum file://$t/app.wasm file://$t/release.txt"
+  "hello stone $code $checkin $sum file://$t/app.wasm file://$t/release.txt"
 if cmp -s "$t/apps/hello/app.wasm" "$module" \
    && grep -qx "project stone" "$t/apps/hello/release.txt" \
    && grep -qx "check-in $checkin" "$t/apps/hello/release.txt" \
+   && grep -qx "project-code $code" "$t/apps/hello/release.txt" \
    && grep -qx "$sum  app.wasm" "$t/apps/hello/release.txt"; then
   pass "bundled app.wasm and release.txt are what PluginHost reads"
 else
   bad "bundled app.wasm and release.txt are what PluginHost reads"
 fi
 expect "module bytes differ from the pin" fail \
-  "hello stone $checkin $sum file://$t/other.wasm file://$t/release.txt"
+  "hello stone $code $checkin $sum file://$t/other.wasm file://$t/release.txt"
 expect "inventory lists the hash for another file" fail \
-  "hello stone $checkin $sum file://$t/app.wasm file://$t/wrong-file.txt"
+  "hello stone $code $checkin $sum file://$t/app.wasm file://$t/wrong-file.txt"
 expect "inventory names another check-in" fail \
-  "hello stone $checkin $sum file://$t/app.wasm file://$t/wrong-checkin.txt"
+  "hello stone $code $checkin $sum file://$t/app.wasm file://$t/wrong-checkin.txt"
 expect "release folder named for the check-in stands for it" ok \
-  "hello stone $checkin $sum file://$t/rel/63b787002ebc/app.wasm file://$t/rel/63b787002ebc/release.txt"
+  "hello stone $code $checkin $sum file://$t/rel/63b787002ebc/app.wasm file://$t/rel/63b787002ebc/release.txt"
 expect "release folder named for another check-in" fail \
-  "hello stone $checkin $sum file://$t/rel/0000000000ab/app.wasm file://$t/rel/0000000000ab/release.txt"
+  "hello stone $code $checkin $sum file://$t/rel/0000000000ab/app.wasm file://$t/rel/0000000000ab/release.txt"
+expect "the release names another project code" fail \
+  "hello stone $code $checkin $sum file://$t/app.wasm file://$t/wrong-code.txt"
+expect "project code not 40 or 64 hex digits" fail \
+  "hello stone 958b5706a6 $checkin $sum file://$t/app.wasm file://$t/release.txt"
 expect "module address missing" fail \
-  "hello stone $checkin $sum file://$t/missing.wasm file://$t/release.txt"
+  "hello stone $code $checkin $sum file://$t/missing.wasm file://$t/release.txt"
 expect "short check-in" fail \
-  "hello stone 63b787002e $sum file://$t/app.wasm file://$t/release.txt"
+  "hello stone $code 63b787002e $sum file://$t/app.wasm file://$t/release.txt"
 expect "plain http refused" fail \
-  "hello stone $checkin $sum http://127.0.0.1:9/app.wasm file://$t/release.txt"
+  "hello stone $code $checkin $sum http://127.0.0.1:9/app.wasm file://$t/release.txt"
 grep -q 'Protocol "http" disabled' "$t/log" && pass "http refused by protocol, not by a failed connection" || bad "http refused by protocol, not by a failed connection"
-expect "five fields" fail \
-  "hello stone $checkin $sum file://$t/app.wasm"
+expect "a field missing" fail \
+  "hello stone $code $checkin $sum file://$t/app.wasm"
 expect "the pin file as committed bundles nothing" ok "# nothing pinned"
 
 [ "$failures" -eq 0 ] && echo "all passed" || { echo "$failures failed"; exit 1; }

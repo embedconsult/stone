@@ -29,6 +29,7 @@ for dir in "$APPS"/*/; do
   rel="$dir/release.txt"
   [ -f "$rel" ] || fail "$name: no release.txt"
   grep -qE '^project [a-z0-9-]+$' "$rel" || fail "$name: release.txt names no project"
+  grep -qE '^project-code ([0-9a-f]{40}|[0-9a-f]{64})$' "$rel" || fail "$name: release.txt names no project code"
   ! grep -q '^remote ' "$rel" || fail "$name: an app runs on the phone, not as a page on its server"
   sum=$(awk '$2 == "app.wasm" { print $1 }' "$rel")
   [ -n "$sum" ] || fail "$name: release.txt lists no app.wasm"
@@ -39,12 +40,11 @@ for dir in "$APPS"/*/; do
 done
 special=$(find "$ROOT/ios/Stone" -name '*.swift' -exec grep -l -e 'ocx2-cgi/app/console' -e 'consoleURL' -e 'remotePage' {} + || true)
 [ -z "$special" ] || fail "an app is a server page in a screen: $special"
-# An app's project is matched to a phone clone by PluginHost.projectName
-# (the last part of the clone's server address), never by its file name:
-# Stone names files "Console-1a2b3c4d.fossil", so "ocx-console" never
-# matched, and Apps said "Its repository isn't on this phone" beside a
-# synced ocx-console clone (maintainer, ocx-console forum 5a5c5b9cba).
-byfile=$(find "$ROOT/ios/Stone" -name '*.swift' -exec grep -n -e '[=!]= app\.project' -e 'app\.project [=!]=' {} + \
-  | grep 'fileName' | grep -v 'projectName(' || true)
-[ -z "$byfile" ] || fail "an app's project is matched by file name: $byfile"
+# An app's repository is the phone's clone with exactly the project code
+# its release.txt names, never one matched by a name: names are labels,
+# and a same-named repository is another project (maintainer, on
+# fcb993b50a: "it didn't swap one ill-conceived search pattern for
+# another, did it?"; stone forum a12d40ff97).
+byname=$(find "$ROOT/ios/Stone" -name '*.swift' -exec grep -nE -e '[=!]= *app\.project([^C]|$)' -e 'app\.project *[=!]=' -e 'projectName\(' {} + || true)
+[ -z "$byname" ] || fail "an app is matched to a repository by name: $byname"
 echo "ok: $count apps, each a local module declared in Apps; no screen special to one app"
