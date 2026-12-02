@@ -47,9 +47,7 @@ struct AppsView: View {
                 Text("No apps in this build.")
             }
             ForEach(PluginHost.apps) { app in
-                AppRow(app: app, repoHere: store.repos.contains {
-                    PluginHost.projectName(remoteURL: $0.remoteURL, fileName: $0.fileName) == app.project
-                })
+                AppRow(app: app, repoHere: PluginHost.context(app, store).home != nil)
             }
         }
         .navigationTitle("Apps")

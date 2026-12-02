@@ -30,6 +30,8 @@ enum PluginHost {
         let name: String
         let path: String
         let login: String
+        /// The repository's Fossil project code: its identity. `name` is a label.
+        let code: String
     }
 
     /// What a run's imports may reach: the app's project's repository, if
@@ -55,6 +57,8 @@ enum PluginHost {
     struct App: Identifiable, Hashable {
         let name: String
         let project: String
+        /// The Fossil project code of the app's repository, from release.txt.
+        let projectCode: String
         let checkin: String
         let sha256: String
         let module: URL
@@ -63,7 +67,7 @@ enum PluginHost {
     }
 
     /// Stone's bundled apps, by name. release.txt holds "project NAME",
-    /// "check-in HASH" and a sha256sum line for app.wasm.
+    /// "project-code CODE", "check-in HASH" and a sha256sum line for app.wasm.
     static let apps: [App] = {
         guard let root = Bundle.main.url(forResource: "Apps", withExtension: nil),
               let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return [] }
@@ -72,18 +76,19 @@ enum PluginHost {
             guard let text = try? String(contentsOf: folder.appendingPathComponent("release.txt"), encoding: .utf8) else {
                 return nil
             }
-            var project = "", checkin = "", sha256 = ""
+            var project = "", code = "", checkin = "", sha256 = ""
             for line in text.split(whereSeparator: \.isNewline) {
                 let parts = line.split(separator: " ").map(String.init)
                 guard parts.count == 2 else { continue }
                 switch parts[0] {
                 case "project": project = parts[1]
+                case "project-code": code = parts[1].lowercased()
                 case "check-in": checkin = parts[1]
                 default: if parts[1] == "app.wasm" { sha256 = parts[0].lowercased() }
                 }
             }
-            guard !sha256.isEmpty else { return nil }
-            return App(name: name, project: project, checkin: checkin, sha256: sha256,
+            guard !sha256.isEmpty, !code.isEmpty else { return nil }
+            return App(name: name, project: project, projectCode: code, checkin: checkin, sha256: sha256,
                        module: folder.appendingPathComponent("app.wasm"))
         }
     }()
@@ -101,11 +106,11 @@ enum PluginHost {
     /// Plugin runs happen here, one at a time, off the main thread.
     static let queue = DispatchQueue(label: "org.beagleboard.stone.plugins")
 
-    /// A repo's project name: the last part of its server address (the
-    /// name apps and their release.txt use, such as "ocx-console"), or its
-    /// file's name when it has no server. Matching on the file name never
-    /// found a clone, since Stone names files "Name-1a2b3c4d.fossil".
-    nonisolated static func projectName(remoteURL: String?, fileName: String) -> String {
+    /// A repo's label for apps (the `projects` call and `repository`
+    /// arguments): the last part of its server address, such as
+    /// "ocx-console", or its file's name when it has no server. Only a
+    /// label: an app's repository is found by project code (`context`).
+    nonisolated static func label(remoteURL: String?, fileName: String) -> String {
         if let remoteURL, let url = URL(string: remoteURL) {
             let last = (url.lastPathComponent as NSString).deletingPathExtension
             if !last.isEmpty && last != "/" { return last }
@@ -113,20 +118,31 @@ enum PluginHost {
         return (fileName as NSString).deletingPathExtension
     }
 
+    /// A repository file's Fossil project code (config 'project-code'),
+    /// which never changes; empty if unreadable.
+    nonisolated static func projectCode(_ path: String) -> String {
+        FossilQuery.rows(path, "SELECT value FROM config WHERE name='project-code'").first?.first?.lowercased() ?? ""
+    }
     @MainActor
     static func place(_ repo: Repo, _ store: RepoStore) -> Place {
-        Place(name: projectName(remoteURL: repo.remoteURL, fileName: repo.fileName),
-              path: store.fileURL(for: repo).path,
-              login: ConversationStore.login(for: repo))
+        let path = store.fileURL(for: repo).path
+        return Place(name: label(remoteURL: repo.remoteURL, fileName: repo.fileName),
+                     path: path, login: ConversationStore.login(for: repo), code: projectCode(path))
+    }
+
+    /// The app's repository is the one place whose project code is exactly
+    /// the app's; with none, or with two (ambiguous), it has none. Names
+    /// never decide it: a same-named repository is another project.
+    nonisolated static func context(_ app: App, _ all: [Place]) -> Context {
+        let matches = all.filter { !$0.code.isEmpty && $0.code == app.projectCode }
+        let home = matches.count == 1 ? matches[0] : nil
+        return Context(home: home, others: all.filter { $0.code != app.projectCode })
     }
 
     @MainActor
     static func context(_ app: App, _ store: RepoStore) -> Context {
-        let all = store.repos.map { place($0, store) }
-        return Context(home: all.first { $0.name == app.project },
-                       others: all.filter { $0.name != app.project })
+        context(app, store.repos.map { place($0, store) })
     }
-
     /// Runs one request through the module, on `queue`. As on the server,
     /// PATH_INFO is the page's path below the app, and SCRIPT_NAME the app's
     /// base: empty here, since the app is the root of stone-plugin://plugin,
