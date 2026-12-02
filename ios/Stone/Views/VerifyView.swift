@@ -411,6 +411,7 @@ struct VerifyView: View {
             outcomes.append(projectFound(app, context))
             outcomes.append(sameNameDoesNotStandIn(app))
             outcomes.append(fossilEnvironment(app, context))
+            outcomes.append(await chatWaitAnswers(app, context))
             let started = Date()
             let result = await PluginHost.run(module, context, method: "GET", query: "", body: Data(), contentType: "")
             let seconds = Date().timeIntervalSince(started)
@@ -478,6 +479,24 @@ struct VerifyView: View {
         let missing = want.filter { !env.contains($0) } + (env.contains { $0.hasPrefix("FOSSIL_CAPABILITIES=") } ? [] : ["FOSSIL_CAPABILITIES"])
         outcome.passed = missing.isEmpty
         outcome.detail = missing.isEmpty ? "\(home.name) as \(home.login)" : "missing " + missing.joined(separator: ", ")
+        return outcome
+    }
+
+    /// An app page's /chat-poll wait is answered by Stone from the app's
+    /// clone, in Fossil's shape: asked with name=-1, at once, with the
+    /// clone's newest artifact as msgid (stone forum a12d40ff97).
+    private func chatWaitAnswers(_ app: PluginHost.App, _ context: PluginHost.Context) async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "\(app.title)'s page gets an answer to its chat wait")
+        guard let home = context.home else {
+            outcome.passed = nil
+            outcome.detail = "no clone of \(app.project) on this phone"
+            return outcome
+        }
+        let data = await PluginSchemeHandler.chatPoll(home, after: -1)
+        let msgs = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["msgs"] as? [[String: Any]] ?? []
+        let msgid = msgs.last?["msgid"] as? Int ?? 0
+        outcome.passed = msgid > 0
+        outcome.detail = msgid > 0 ? "msgid \(msgid)" : String(decoding: data, as: UTF8.self).prefix(80).description
         return outcome
     }
 

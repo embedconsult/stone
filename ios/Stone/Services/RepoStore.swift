@@ -292,8 +292,13 @@ final class RepoStore: ObservableObject {
         }
     }
 
+    /// Posted when a repo's sync ends, whatever its result; app pages'
+    /// /chat-poll waits wake on it (PluginSchemeHandler).
+    static let syncFinished = Notification.Name("StoneRepoSyncFinished")
+
     private func record(_ status: RepoSyncStatus, trigger: SyncTrigger, log: String, for id: UUID) {
         syncRecords[id] = RepoSyncRecord(status: status, trigger: trigger, finishedAt: Date(), log: log)
+        NotificationCenter.default.post(name: Self.syncFinished, object: nil)
     }
 
     /// What a sync that ran to the end achieved. Ground truth (ticket
