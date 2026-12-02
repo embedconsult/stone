@@ -158,6 +158,7 @@ final class RepoStore: ObservableObject {
         let id = UUID()
         let authURL = try Self.urlWithPassword(remoteURL, password: password)
         let result = await engine.run(["clone", authURL, path])
+        Self.logStall("clone \(name)", result)
         guard result.succeeded else { throw StoreError.fossil(result.output) }
         await disableLocalauthSetting(at: path)
         await pullTicketConfig(authURL: authURL, path: path)
@@ -301,6 +302,26 @@ final class RepoStore: ObservableObject {
         NotificationCenter.default.post(name: Self.syncFinished, object: nil)
     }
 
+    /// The bridge's line when it ended a sync because no data came for its
+    /// idle limit (StoneFossil.c, the stall watcher), or nil (forum
+    /// bf03cfb54e). Only for a run that failed: the bridge may also have
+    /// ended a quiet connection that wasn't the run's own. Checked first
+    /// for a failed run, whose output also reads as a connection failure
+    /// with a vaguer reason.
+    nonisolated static func detectStall(_ output: String) -> String? {
+        output.split(separator: "\n").first(where: { $0.hasPrefix("Stone ended this sync:") }).map(String.init)
+    }
+
+    /// A network command the bridge ended for lack of data goes in the
+    /// Hang Log with what it was ("sync Stone") and the network the phone
+    /// uses now. It isn't retried
+    /// here; the next sync comes from the usual triggers.
+    static func logStall(_ what: String, _ result: FossilEngine.CommandResult) {
+        guard !result.succeeded || detectConnectionFailure(result.output) != nil,
+              let line = detectStall(result.output) else { return }
+        HangLog.fault("\(what) stalled. \(line) Network now: \(NetworkStatus.shared.kind).")
+    }
+
     /// What a sync that ran to the end achieved. Ground truth (ticket
     /// f0c612c027): a LOCAL SQLite failure must be checked before a server
     /// refusal, since a local authorizer error's own text would otherwise
@@ -319,6 +340,7 @@ final class RepoStore: ObservableObject {
     /// What a sync that threw amounts to, with the same order of checks.
     nonisolated static func status(for error: Error) -> RepoSyncStatus {
         if case .fossil(let message)? = error as? StoreError {
+            if let line = detectStall(message) { return .failure(line) }
             if let reason = detectLocalSQLiteFailure(message) { return .localFailure(reason) }
             if let reason = detectAuthFailure(message) { return .authFailed(reason) }
             if let reason = detectConnectionFailure(message) { return .failure(reason) }
@@ -341,6 +363,7 @@ final class RepoStore: ObservableObject {
         HangLog.doing("sync \(repo.name)")
         var result = await engine.run(["sync", authURL, "-R", path])
         HangLog.doing("sync \(repo.name) done")
+        Self.logStall("sync \(repo.name)", result)
         var syncSeconds = Date().timeIntervalSince(syncStartedAt)
 
         if !result.succeeded, Self.indicatesMissingTicketColumn(result.output) {
@@ -357,6 +380,7 @@ final class RepoStore: ObservableObject {
             HangLog.doing("sync \(repo.name) again")
             result = await engine.run(["sync", authURL, "-R", path])
             HangLog.doing("sync \(repo.name) done")
+            Self.logStall("sync \(repo.name)", result)
             syncSeconds += Date().timeIntervalSince(syncStartedAt)
         } else if result.succeeded, Self.isConfigPullDue(lastPullAt: repo.lastTicketConfigPullAt) {
             // Not broken, but ticket config also carries report/edit setup
@@ -420,7 +444,8 @@ final class RepoStore: ObservableObject {
     /// a failure here doesn't block the clone/sync itself.
     private func pullTicketConfig(authURL: String, path: String) async {
         HangLog.doing("ticket-config pull")
-        _ = await engine.run(["configuration", "pull", "ticket", authURL, "--overwrite", "-R", path])
+        let result = await engine.run(["configuration", "pull", "ticket", authURL, "--overwrite", "-R", path])
+        Self.logStall("ticket-config pull", result)
         HangLog.doing("ticket-config pull done")
     }
 
@@ -428,7 +453,8 @@ final class RepoStore: ObservableObject {
     /// `--overwrite` reasoning as pullTicketConfig(_:_:).
     private func pullSkinConfig(authURL: String, path: String) async {
         HangLog.doing("skin pull")
-        _ = await engine.run(["configuration", "pull", "skin", authURL, "--overwrite", "-R", path])
+        let result = await engine.run(["configuration", "pull", "skin", authURL, "--overwrite", "-R", path])
+        Self.logStall("skin pull", result)
         HangLog.doing("skin pull done")
     }
 

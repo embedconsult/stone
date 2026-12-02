@@ -144,8 +144,13 @@ void stone_fossil_set_home(const char *path) {
     setenv("FOSSIL_HOME", path, 1);
 }
 
+/* The stall watcher for network commands, defined after the server state. */
+struct StallWatch;
+static struct StallWatch *stall_watch_begin(int argc, char *argv[], int idle_seconds);
+static char *stall_watch_end(struct StallWatch *w);
+
 /* argv here is the FULL vector including "fossil" at index 0. */
-static int invoke_fossil(int argc, char *argv[], char **out_text) {
+static int invoke_fossil(int argc, char *argv[], char **out_text, int idle_seconds) {
     pthread_once(&g_env_once, stone_init_env);
     pthread_mutex_lock(&g_fossil_lock);
 
@@ -169,6 +174,7 @@ static int invoke_fossil(int argc, char *argv[], char **out_text) {
      * unwinds back here instead of terminating the process. */
     int rc;
     g_exit_code = 0;
+    struct StallWatch *const watch = stall_watch_begin(argc, argv, idle_seconds);
     if (setjmp(g_exit_jmp) == 0) {
         g_exit_armed = 1;
         rc = fossil_main(argc, argv);
@@ -177,6 +183,12 @@ static int invoke_fossil(int argc, char *argv[], char **out_text) {
         rc = g_exit_code;
     }
     g_exit_armed = 0;
+    char *stall_note = stall_watch_end(watch);
+    /* The note is evidence, not the verdict: Fossil exits 0 from a sync
+     * whose server never replied ("Round-trips: 0"), and a command that
+     * succeeded anyway lost only a quiet connection that wasn't its own.
+     * RepoStore uses the note only for a run that otherwise failed. */
+    if (stall_note != NULL) printf("\n%s\n", stall_note);
 
     if (out_text != NULL && cap_fd >= 0) {
         fflush(stdout);
@@ -196,12 +208,18 @@ static int invoke_fossil(int argc, char *argv[], char **out_text) {
         unlink(cap_path);
         free(cap_path);
     }
+    free(stall_note);
 
     pthread_mutex_unlock(&g_fossil_lock);
     return rc;
 }
 
 int stone_fossil_run(int argc, const char *const argv[], char **out_text) {
+    return stone_fossil_run_idle(argc, argv, out_text, 0);
+}
+
+int stone_fossil_run_idle(int argc, const char *const argv[], char **out_text,
+                          int idle_seconds) {
     if (out_text) *out_text = NULL;
 
     /* Prepend "fossil" to form the full argument vector. */
@@ -225,7 +243,7 @@ int stone_fossil_run(int argc, const char *const argv[], char **out_text) {
     }
     memcpy(owned, vec, (size_t)full * sizeof(char *));
 
-    int rc = invoke_fossil(full, vec, out_text);
+    int rc = invoke_fossil(full, vec, out_text, idle_seconds);
 
     for (int i = 0; i < full; i++) free(owned[i]);
     free(owned);
@@ -247,6 +265,276 @@ typedef struct {
 
 static ServerState g_server = {.listen_fd = -1, .port = 0, .repo_path = NULL,
                                .running = 0};
+
+/* ------------------------------------------------------------------ */
+/* Stall watcher for network commands                                  */
+/* ------------------------------------------------------------------ */
+/*
+ * Fossil's client reads from the network with no timeout: recv() in
+ * http_socket.c, BIO_read() in http_ssl.c. A connection left behind when the
+ * phone changes networks (Wi-Fi to cellular) gets no data and no error, so a
+ * sync waited forever, holding g_fossil_lock, and every later Fossil call
+ * queued behind it (stone, forum bf03cfb54e). A connect() that never
+ * completes is not watched here; the kernel ends it (about 75 s).
+ *
+ * While sync, pull, push, clone or configuration runs, a thread looks once a
+ * second at each connected TCP socket that the command could own: opened
+ * since it began (an fd and local port not seen at the start), to the port
+ * of the command's URL, and not one of the loopback server's connections.
+ * Each socket's own bytes moved are tracked (received, plus sent less
+ * retransmitted), so another busy connection cannot hide a dead one. A
+ * A socket that has moved nothing for the idle limit (60 s) is shut down,
+ * with SIGPIPE off: Fossil's read then fails and the command
+ * ends through its own error path. invoke_fossil adds a line starting
+ * "Stone ended this sync:" to the output; for a run that failed, RepoStore
+ * shows that line as the reason and writes a Hang Log entry. Nothing retries.
+ *
+ * Fossil itself is untouched. A URLSession connection opened during the
+ * command to the same port and silent for the whole limit would also be
+ * shut down; those requests report their errors.
+ */
+#include <sys/resource.h>
+#if defined(__linux__)
+#include <linux/tcp.h>   /* struct tcp_info, which netinet/tcp.h hides here */
+#else
+#include <netinet/tcp.h>
+#endif
+#include <time.h>
+
+#define STONE_IDLE_DEFAULT 60
+#define STONE_WATCH_MAX_FD 4096
+#define STONE_WATCH_TRACKED 32
+
+typedef struct {
+    int fd, lport, seen;
+    unsigned long long moved, rx, tx;
+    time_t since;
+    char peer[96];
+} StallSocket;
+
+typedef struct StallWatch {
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    int done;
+    int fired;
+    int idle_limit;
+    int want_port;              /* the URL's port; 0 = any */
+    int max_fd;
+    int before[STONE_WATCH_MAX_FD];   /* local port + 1 of each socket open at the start */
+    StallSocket tracked[STONE_WATCH_TRACKED];
+    int ntracked;
+    char note[256];
+} StallWatch;
+
+/* Is fd a connected TCP socket with byte counts? If so, sets its local and
+ * peer ports, its bytes moved (received, sent, and the total used for
+ * progress) and its peer as text, and returns 1. Without byte counts
+ * nothing can show a stall, so such a socket is never counted and the
+ * watch never fires. */
+static int stall_socket(int fd, int *lport, int *pport, unsigned long long *rx,
+                        unsigned long long *tx, unsigned long long *moved,
+                        char *peer, size_t peer_len) {
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISSOCK(st.st_mode)) return 0;
+    int type = 0;
+    socklen_t tl = sizeof(type);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) != 0 || type != SOCK_STREAM) return 0;
+    struct sockaddr_storage ps, ls;
+    socklen_t pl = sizeof(ps), ll = sizeof(ls);
+    if (getpeername(fd, (struct sockaddr *)&ps, &pl) != 0) return 0;
+    if (ps.ss_family != AF_INET && ps.ss_family != AF_INET6) return 0;
+    if (getsockname(fd, (struct sockaddr *)&ls, &ll) != 0) return 0;
+    *lport = ls.ss_family == AF_INET ? ntohs(((struct sockaddr_in *)&ls)->sin_port)
+                                     : ntohs(((struct sockaddr_in6 *)&ls)->sin6_port);
+    if (g_server.port > 0 && *lport == g_server.port) return 0;   /* the loopback server's */
+    char host[INET6_ADDRSTRLEN] = "?";
+    if (ps.ss_family == AF_INET) {
+        inet_ntop(AF_INET, &((struct sockaddr_in *)&ps)->sin_addr, host, sizeof(host));
+        *pport = ntohs(((struct sockaddr_in *)&ps)->sin_port);
+    } else {
+        inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&ps)->sin6_addr, host, sizeof(host));
+        *pport = ntohs(((struct sockaddr_in6 *)&ps)->sin6_port);
+    }
+    snprintf(peer, peer_len, "%s port %d", host, *pport);
+    int counted = 0;
+#if defined(TCP_CONNECTION_INFO)
+    struct tcp_connection_info ci;
+    socklen_t cl = sizeof(ci);
+    if (getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &ci, &cl) == 0) {
+        *rx = ci.tcpi_rxbytes;
+        *tx = ci.tcpi_txbytes;
+        *moved = ci.tcpi_rxbytes + (ci.tcpi_txbytes - ci.tcpi_txretransmitbytes);
+        counted = 1;
+    }
+#elif defined(TCP_INFO) && defined(__linux__)
+    struct tcp_info ti;
+    socklen_t il = sizeof(ti);
+    if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &il) == 0) {
+        *rx = ti.tcpi_bytes_received;
+        *tx = ti.tcpi_bytes_acked;
+        *moved = *rx + *tx;
+        counted = 1;
+    }
+#endif
+    return counted;
+}
+
+/* The port of the first http(s) URL among the command's arguments, or 0. */
+static int stall_url_port(int argc, char *argv[]) {
+    for (int i = 2; i < argc; i++) {
+        const char *u = argv[i];
+        const char *p = u ? strstr(u, "://") : NULL;
+        if (p == NULL) continue;
+        int dflt = strncmp(u, "https://", 8) == 0 ? 443 : strncmp(u, "http://", 7) == 0 ? 80 : 0;
+        if (dflt == 0) continue;
+        const char *h = p + 3;
+        const char *end = strchr(h, '/');
+        if (end == NULL) end = h + strlen(h);
+        for (const char *q = h; q < end; q++) if (*q == '@') h = q + 1;
+        const char *colon = NULL;
+        if (*h == '[') {
+            const char *rb = memchr(h, ']', (size_t)(end - h));
+            if (rb && rb + 1 < end && rb[1] == ':') colon = rb + 1;
+        } else {
+            colon = memchr(h, ':', (size_t)(end - h));
+        }
+        /* A plain http remote may redirect to https: watch any port. */
+        return colon ? atoi(colon + 1) : (dflt == 80 ? 0 : dflt);
+    }
+    return 0;
+}
+
+static void *stall_watch_main(void *arg) {
+    StallWatch *w = (StallWatch *)arg;
+    pthread_mutex_lock(&w->lock);
+    while (!w->done) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += 1;
+        pthread_cond_timedwait(&w->cond, &w->lock, &until);
+        if (w->done) break;
+        time_t now = time(NULL);
+
+        for (int i = 0; i < w->ntracked; i++) w->tracked[i].seen = 0;
+        for (int fd = 0; fd < w->max_fd; fd++) {
+            int lport = 0, pport = 0;
+            unsigned long long rx = 0, tx = 0, moved = 0;
+            char peer[96];
+            if (!stall_socket(fd, &lport, &pport, &rx, &tx, &moved, peer, sizeof(peer))) continue;
+            if (w->before[fd] == lport + 1) continue;           /* open at the start */
+            if (w->want_port && pport != w->want_port) continue;
+            StallSocket *t = NULL;
+            for (int i = 0; i < w->ntracked; i++)
+                if (w->tracked[i].fd == fd && w->tracked[i].lport == lport) t = &w->tracked[i];
+            if (t == NULL) {
+                if (w->ntracked == STONE_WATCH_TRACKED) continue;
+                t = &w->tracked[w->ntracked++];
+                memset(t, 0, sizeof(*t));
+                t->fd = fd; t->lport = lport; t->moved = moved; t->since = now;
+            } else if (t->moved != moved) {
+                t->moved = moved;
+                t->since = now;
+            }
+            t->seen = 1; t->rx = rx; t->tx = tx;
+            memcpy(t->peer, peer, sizeof(t->peer));
+        }
+        int kept = 0;   /* forget sockets that closed */
+        for (int i = 0; i < w->ntracked; i++)
+            if (w->tracked[i].seen) w->tracked[kept++] = w->tracked[i];
+        w->ntracked = kept;
+
+        /* Each socket on its own, so a busy one can't hide a dead one. A
+         * quiet one that wasn't the command's is harmless to end: the note
+         * counts only for a run that failed (RepoStore). */
+        for (int i = 0; i < w->ntracked; i++) {
+            StallSocket *t = &w->tracked[i];
+            if (now - t->since < w->idle_limit) continue;
+#if defined(SO_NOSIGPIPE)
+            int one = 1;
+            setsockopt(t->fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+            shutdown(t->fd, SHUT_RDWR);
+            t->since = now;   /* once; Fossil closes it soon */
+            if (!w->fired) {
+                snprintf(w->note, sizeof(w->note),
+                         "Stone ended this sync: no data from %s for %ld s, after %llu bytes received and %llu sent.",
+                         t->peer, (long)(now - t->since), t->rx, t->tx);
+            }
+            w->fired = 1;
+        }
+    }
+    pthread_mutex_unlock(&w->lock);
+    return NULL;
+}
+
+/* Starts a watch for a network command (argv[1] is the command), or NULL.
+ * idle_seconds <= 0 means the default. */
+static StallWatch *stall_watch_begin(int argc, char *argv[], int idle_seconds) {
+    if (argc < 2 || argv[1] == NULL) return NULL;
+    const char *cmd = argv[1];
+    if (strcmp(cmd, "sync") != 0 && strcmp(cmd, "pull") != 0 && strcmp(cmd, "push") != 0
+        && strcmp(cmd, "clone") != 0 && strcmp(cmd, "configuration") != 0) return NULL;
+    StallWatch *w = (StallWatch *)calloc(1, sizeof(StallWatch));
+    if (w == NULL) return NULL;
+    w->idle_limit = idle_seconds > 0 ? idle_seconds : STONE_IDLE_DEFAULT;
+    w->want_port = stall_url_port(argc, argv);
+    struct rlimit rl;
+    w->max_fd = STONE_WATCH_MAX_FD;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < (rlim_t)STONE_WATCH_MAX_FD)
+        w->max_fd = (int)rl.rlim_cur;
+    for (int fd = 0; fd < w->max_fd; fd++) {
+        struct stat st;
+        struct sockaddr_storage ls;
+        socklen_t ll = sizeof(ls);
+        if (fstat(fd, &st) != 0 || !S_ISSOCK(st.st_mode)) continue;
+        if (getsockname(fd, (struct sockaddr *)&ls, &ll) != 0) { w->before[fd] = 1; continue; }
+        int lport = ls.ss_family == AF_INET ? ntohs(((struct sockaddr_in *)&ls)->sin_port)
+                  : ls.ss_family == AF_INET6 ? ntohs(((struct sockaddr_in6 *)&ls)->sin6_port) : 0;
+        w->before[fd] = lport + 1;
+    }
+    pthread_mutex_init(&w->lock, NULL);
+    pthread_cond_init(&w->cond, NULL);
+    if (pthread_create(&w->thread, NULL, stall_watch_main, w) != 0) {
+        pthread_mutex_destroy(&w->lock);
+        pthread_cond_destroy(&w->cond);
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+
+int stone_fossil_silent_listener(int *out_port) {
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(a);
+    if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(s, 4) != 0
+        || getsockname(s, (struct sockaddr *)&a, &len) != 0) {
+        close(s);
+        return -1;
+    }
+    if (out_port) *out_port = ntohs(a.sin_port);
+    return s;
+}
+
+/* Stops the watch. If it ended the command, returns its malloc()'d note. */
+static char *stall_watch_end(StallWatch *w) {
+    if (w == NULL) return NULL;
+    pthread_mutex_lock(&w->lock);
+    w->done = 1;
+    pthread_cond_signal(&w->cond);
+    pthread_mutex_unlock(&w->lock);
+    pthread_join(w->thread, NULL);
+    char *note = w->fired ? strdup(w->note) : NULL;
+    pthread_mutex_destroy(&w->lock);
+    pthread_cond_destroy(&w->cond);
+    free(w);
+    return note;
+}
 
 /* Guards g_server.repo_path so it can be swapped (retargeted) from another
  * thread while the accept loop is reading it between requests. */
@@ -370,7 +658,7 @@ static void handle_connection(int cfd) {
         NULL};
     int argc = (int)(sizeof(argv) / sizeof(argv[0])) - 1;
 
-    invoke_fossil(argc, argv, NULL);
+    invoke_fossil(argc, argv, NULL, 0);
     free(repo);
 
     char *resp = NULL;

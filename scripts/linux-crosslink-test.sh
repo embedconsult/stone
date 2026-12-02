@@ -209,3 +209,7 @@ echo "Concurrency: stone_fossil_query and stone_fossil_card on 4 threads alongsi
 cp "${SERVER_REPO}" "${WORK}/query-lock.fossil"
 "${WORK}/query-lock-test" "${WORK}/query-lock.fossil" 5
 echo "PASS: reads wait out a write, and no read's error reaches the writer's output."
+
+echo
+echo "Stalled sync (forum bf03cfb54e): a sync with no data from its server ends and says why..."
+bash "${REPO_ROOT}/scripts/linux-stuck-sync-test.sh"

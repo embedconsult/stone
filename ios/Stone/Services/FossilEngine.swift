@@ -28,6 +28,19 @@ actor FossilEngine {
         runNow(args)
     }
 
+    /// `run`, ending a network command whose connection moves no data for
+    /// `idleLimit` seconds instead of the bridge's 60 (forum bf03cfb54e).
+    /// For Verify This Build's stalled-sync check.
+    func run(_ args: [String], idleLimit: Int32) -> CommandResult {
+        withCArgv(args) { argc, argv in
+            var outPtr: UnsafeMutablePointer<CChar>? = nil
+            let code = stone_fossil_run_idle(argc, argv, &outPtr, idleLimit)
+            let text = outPtr.map { String(cString: $0) } ?? ""
+            if let p = outPtr { free(p) }
+            return CommandResult(exitCode: code, output: text)
+        }
+    }
+
     /// `run`, for a caller on a thread of its own that can't await: a
     /// plugin's import (PluginHost), answered while its module runs. The C
     /// bridge serializes Fossil runs itself.

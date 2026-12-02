@@ -17,14 +17,24 @@ final class NetworkStatus: ObservableObject {
     static let shared = NetworkStatus()
 
     @Published private(set) var online = true
+    /// Which network the phone uses now, for the Hang Log: "Wi-Fi",
+    /// "cellular", "wired", "other" or "none".
+    @Published private(set) var kind = "unknown"
 
     private let monitor = NWPathMonitor()
 
     private init() {
         monitor.pathUpdateHandler = { path in
             let online = path.status == .satisfied
+            let kind: String
+            if !online { kind = "none" }
+            else if path.usesInterfaceType(.wifi) { kind = "Wi-Fi" }
+            else if path.usesInterfaceType(.cellular) { kind = "cellular" }
+            else if path.usesInterfaceType(.wiredEthernet) { kind = "wired" }
+            else { kind = "other" }
             Task { @MainActor in
                 if NetworkStatus.shared.online != online { NetworkStatus.shared.online = online }
+                if NetworkStatus.shared.kind != kind { NetworkStatus.shared.kind = kind }
             }
         }
         monitor.start(queue: DispatchQueue(label: "Stone.NetworkStatus"))
