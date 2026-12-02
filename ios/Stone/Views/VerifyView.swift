@@ -410,6 +410,7 @@ struct VerifyView: View {
             let context = PluginHost.context(app, store)
             outcomes.append(projectFound(app, context))
             outcomes.append(sameNameDoesNotStandIn(app))
+            outcomes.append(fossilEnvironment(app, context))
             let started = Date()
             let result = await PluginHost.run(module, context, method: "GET", query: "", body: Data(), contentType: "")
             let seconds = Date().timeIntervalSince(started)
@@ -460,6 +461,23 @@ struct VerifyView: View {
         let ambiguous = PluginHost.context(app, [impostor, genuine, twin]).home?.path
         outcome.passed = picked == "/genuine" && ambiguous == nil
         outcome.detail = "picked \(picked ?? "none"); with two of its code, \(ambiguous ?? "none")"
+        return outcome
+    }
+
+    /// An app run with its repository gets the host API's FOSSIL_REPOSITORY,
+    /// FOSSIL_USER, FOSSIL_CAPABILITIES and FOSSIL_URL, from that clone.
+    private func fossilEnvironment(_ app: PluginHost.App, _ context: PluginHost.Context) -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "\(app.title) gets FOSSIL_REPOSITORY, FOSSIL_USER, FOSSIL_CAPABILITIES and FOSSIL_URL")
+        guard let home = context.home else {
+            outcome.passed = nil
+            outcome.detail = "no clone of \(app.project) on this phone"
+            return outcome
+        }
+        let env = PluginHost.environment(context, method: "GET", path: "/", query: "", body: Data(), contentType: "")
+        let want = ["FOSSIL_REPOSITORY=\(home.name)", "FOSSIL_USER=\(home.login)"] + (home.url.isEmpty ? [] : ["FOSSIL_URL=\(home.url)"])
+        let missing = want.filter { !env.contains($0) } + (env.contains { $0.hasPrefix("FOSSIL_CAPABILITIES=") } ? [] : ["FOSSIL_CAPABILITIES"])
+        outcome.passed = missing.isEmpty
+        outcome.detail = missing.isEmpty ? "\(home.name) as \(home.login)" : "missing " + missing.joined(separator: ", ")
         return outcome
     }
 

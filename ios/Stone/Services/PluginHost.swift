@@ -32,6 +32,8 @@ enum PluginHost {
         let login: String
         /// The repository's Fossil project code: its identity. `name` is a label.
         let code: String
+        /// Its server's web address, without credentials; empty with no server.
+        var url: String = ""
     }
 
     /// What a run's imports may reach: the app's project's repository, if
@@ -127,7 +129,8 @@ enum PluginHost {
     static func place(_ repo: Repo, _ store: RepoStore) -> Place {
         let path = store.fileURL(for: repo).path
         return Place(name: label(remoteURL: repo.remoteURL, fileName: repo.fileName),
-                     path: path, login: ConversationStore.login(for: repo), code: projectCode(path))
+                     path: path, login: ConversationStore.login(for: repo), code: projectCode(path),
+                     url: RemoteSiteView.siteURL(repo)?.absoluteString ?? "")
     }
 
     /// The app's repository is the one place whose project code is exactly
@@ -152,9 +155,7 @@ enum PluginHost {
                     body: Data, contentType: String) async -> WasmRunner.Result {
         await withCheckedContinuation { continuation in
             queue.async {
-                let env = ["REQUEST_METHOD=\(method)", "QUERY_STRING=\(query)", "PATH_INFO=\(path.isEmpty ? "/" : path)", "SCRIPT_NAME=",
-                           "CONTENT_LENGTH=\(body.count)", "CONTENT_TYPE=\(contentType)",
-                           "GATEWAY_INTERFACE=CGI/1.1", "SERVER_SOFTWARE=Stone"]
+                let env = environment(context, method: method, path: path, query: query, body: body, contentType: contentType)
                 let unmanaged = Unmanaged.passRetained(context)
                 defer { unmanaged.release() }
                 let input = String(decoding: body, as: UTF8.self)
@@ -164,6 +165,23 @@ enum PluginHost {
         }
     }
 
+    /// A run's CGI environment. With the app's repository (found by project
+    /// code), the host API's FOSSIL_REPOSITORY (its label), FOSSIL_USER
+    /// (the login Stone writes as), FOSSIL_CAPABILITIES (that login's in
+    /// the clone) and FOSSIL_URL (its server's address, for links to its
+    /// pages), so an app doesn't guess them (stone forum a12d40ff97).
+    static func environment(_ context: Context, method: String, path: String, query: String,
+                            body: Data, contentType: String) -> [String] {
+        var env = ["REQUEST_METHOD=\(method)", "QUERY_STRING=\(query)", "PATH_INFO=\(path.isEmpty ? "/" : path)", "SCRIPT_NAME=",
+                   "CONTENT_LENGTH=\(body.count)", "CONTENT_TYPE=\(contentType)",
+                   "GATEWAY_INTERFACE=CGI/1.1", "SERVER_SOFTWARE=Stone"]
+        if let home = context.home {
+            let caps = FossilQuery.rows(home.path, "SELECT cap FROM user WHERE login = \(FossilQuery.quote(home.login))").first?.first ?? ""
+            env += ["FOSSIL_REPOSITORY=\(home.name)", "FOSSIL_USER=\(home.login)", "FOSSIL_CAPABILITIES=\(caps)"]
+            if !home.url.isEmpty { env.append("FOSSIL_URL=\(home.url)") }
+        }
+        return env
+    }
     /// StoneWasm's host callback: answers one import, as malloc'd JSON.
     static let answer: stone_wasm_host_fn = { context, name, request in
         guard let context, let name, let request else { return nil }
