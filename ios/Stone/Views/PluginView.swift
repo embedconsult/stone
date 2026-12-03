@@ -25,6 +25,14 @@ struct PluginView: View {
         .navigationTitle(app.title)
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .bottom) { NowPlayingBar() }
+        // An app's forum_post is recorded on the phone; sync sends it, and
+        // the repository's sync status shows any refusal (ocx_host_v1).
+        .onReceive(NotificationCenter.default.publisher(for: HostV1.wrote)) { note in
+            guard let path = note.object as? String,
+                  let repo = store.repos.first(where: { store.fileURL(for: $0).path == path }),
+                  !store.syncingRepos.contains(repo.id) else { return }
+            Task { _ = try? await store.sync(repo, trigger: .appPost) }
+        }
         .task {
             if let module = PluginHost.module(app) {
                 handler = PluginSchemeHandler(module: module, context: PluginHost.context(app, store))
@@ -118,6 +126,12 @@ final class PluginSchemeHandler: NSObject, WKURLSchemeHandler, ObservableObject 
         let type = request.value(forHTTPHeaderField: "Content-Type") ?? ""
         // A page's own fetch, not a page being opened: a failed run answers
         // it with JSON {"error": why}, which a page script can show.
+        // A write needs a POST sent by the app's own page: its document and,
+        // when WebKit gives one, its Origin are stone-plugin:// (the view
+        // also never leaves that scheme; PluginWebView).
+        let origin = request.value(forHTTPHeaderField: "Origin")
+        let ownPage = request.mainDocumentURL?.scheme == Self.scheme
+            && (origin == nil || origin!.hasPrefix("\(Self.scheme)://"))
         let fetched = request.mainDocumentURL != url
             && !(request.value(forHTTPHeaderField: "Accept") ?? "").contains("text/html")
         let id = ObjectIdentifier(task)
@@ -141,7 +155,7 @@ final class PluginSchemeHandler: NSObject, WKURLSchemeHandler, ObservableObject 
             running += 1
             defer { running -= 1 }
             let result = await PluginHost.run(module, context, method: method, path: url.path, query: url.query ?? "",
-                                              body: body, contentType: type)
+                                              body: body, contentType: type, ownPage: ownPage)
             guard !stopped.contains(id) else { return }
             let (status, headers, page) = Self.response(result, json: fetched, request: "\(method) \(url.path)")
             if status >= 500 {
@@ -310,9 +324,27 @@ private struct PluginWebView: UIViewRepresentable {
         let configuration = WKWebViewConfiguration()
         configuration.setURLSchemeHandler(handler, forURLScheme: PluginSchemeHandler.scheme)
         let view = WKWebView(frame: .zero, configuration: configuration)
+        view.navigationDelegate = context.coordinator
         view.load(URLRequest(url: PluginSchemeHandler.start))
         return view
     }
 
     func updateUIView(_ view: WKWebView, context: Context) {}
+
+    func makeCoordinator() -> Keeper { Keeper() }
+
+    /// Keeps the app's view on the app's own pages: any other address opens
+    /// in the browser, so no other site's page runs where it could send the
+    /// app a POST (ocx_host_v1 writes).
+    @MainActor
+    final class Keeper: NSObject, WKNavigationDelegate {
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+            guard let url = action.request.url else { return .cancel }
+            if url.scheme == PluginSchemeHandler.scheme || url.absoluteString == "about:blank" { return .allow }
+            if action.navigationType == .linkActivated, ["http", "https"].contains(url.scheme ?? "") {
+                UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            }
+            return .cancel
+        }
+    }
 }

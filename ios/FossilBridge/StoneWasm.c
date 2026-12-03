@@ -20,6 +20,10 @@ static char *stone_wasm_reply = NULL;
 static uint32_t stone_wasm_reply_size = 0;
 
 static int32_t stone_wasm_call(const char *name, const uint8_t *request, uint32_t size) {
+    /* Each call clears the previous reply first (docs/wasm-host.md). */
+    free(stone_wasm_reply);
+    stone_wasm_reply = NULL;
+    stone_wasm_reply_size = 0;
     if (!stone_wasm_host) return -1;
     char *text = malloc((size_t)size + 1);
     if (!text) return -1;
@@ -28,7 +32,6 @@ static int32_t stone_wasm_call(const char *name, const uint8_t *request, uint32_
     char *reply = stone_wasm_host(stone_wasm_context, name, text);
     free(text);
     if (!reply) return -1;
-    free(stone_wasm_reply);
     stone_wasm_reply = reply;
     stone_wasm_reply_size = (uint32_t)strlen(reply);
     return (int32_t)stone_wasm_reply_size;
@@ -47,6 +50,27 @@ static int32_t stone_wasm_copy_reply(wasm_exec_env_t env, uint8_t *buffer, uint3
     if (n) memcpy(buffer, stone_wasm_reply, n);
     return (int32_t)n;
 }
+
+/* The agreed WASM host API (ollama docs/wasm-host.md, ocx_host_v1): its
+ * calls reach the host callback as "ocx_host_v1.NAME". Stone answers
+ * `fossil` (forum_post, markdown) so far; `reply` is shared. */
+static char *stone_wasm_copy(const char *text);
+
+static int32_t stone_wasm_v1_fossil(wasm_exec_env_t env, uint8_t *p, uint32_t n) {
+    /* An exact-length request: a NUL in it is invalid, not a cut. */
+    if (memchr(p, 0, n) != NULL) {
+        free(stone_wasm_reply);
+        stone_wasm_reply = stone_wasm_copy("{\"error\":{\"code\":\"invalid\",\"message\":\"the request holds a NUL byte\"}}");
+        stone_wasm_reply_size = stone_wasm_reply ? (uint32_t)strlen(stone_wasm_reply) : 0;
+        return stone_wasm_reply ? (int32_t)stone_wasm_reply_size : -1;
+    }
+    return stone_wasm_call("ocx_host_v1.fossil", p, n);
+}
+
+static NativeSymbol stone_wasm_v1_imports[] = {
+    { "fossil", (void *)stone_wasm_v1_fossil, "(*~)i", NULL },
+    { "reply", (void *)stone_wasm_copy_reply, "(*~)i", NULL },
+};
 
 static NativeSymbol stone_wasm_imports[] = {
     { "fossil", (void *)stone_wasm_fossil, "(*~)i", NULL },
@@ -124,6 +148,11 @@ int stone_wasm_run_hosted(const unsigned char *module, unsigned int size,
         if (!wasm_runtime_register_natives("console_host", stone_wasm_imports,
                                            sizeof stone_wasm_imports / sizeof stone_wasm_imports[0])) {
             snprintf(error, sizeof error, "WAMR didn't take Stone's imports");
+            goto done;
+        }
+        if (!wasm_runtime_register_natives("ocx_host_v1", stone_wasm_v1_imports,
+                                           sizeof stone_wasm_v1_imports / sizeof stone_wasm_v1_imports[0])) {
+            snprintf(error, sizeof error, "WAMR didn't take Stone's ocx_host_v1 imports");
             goto done;
         }
         stone_wasm_ready = 1;

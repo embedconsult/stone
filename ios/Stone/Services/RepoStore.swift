@@ -36,6 +36,7 @@ enum SyncTrigger: String, Equatable {
     case notification = "opening a notification"
     case verify = "Verify This Build"
     case podcasts = "Podcasts"
+    case appPost = "an app's post"
 }
 
 /// A repository's most recent finished sync, whatever started it: Sync All,

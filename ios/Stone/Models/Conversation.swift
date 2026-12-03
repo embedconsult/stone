@@ -138,6 +138,18 @@ enum ConversationArtifact {
         return withChecksum(text)
     }
 
+    /// The first post of a new forum thread: an H card (its title) in place
+    /// of the reply's G and I cards, as Fossil's forum writes it.
+    static func forumThread(title: String, user: String, body: String,
+                            mimetype: String = "text/x-markdown", date: Date = Date()) -> String {
+        var text = ""
+        text += "D \(FossilTime.dCard(date))\n"
+        text += "H \(Fossilize.encode(title))\n"
+        text += "N \(Fossilize.encode(mimetype))\n"
+        text += "U \(Fossilize.encode(user))\n"
+        text += "W \(body.utf8.count)\n\(body)\n"
+        return withChecksum(text)
+    }
     /// A ticket change that appends `comment` to the ticket's comment
     /// (Fossil's `+icomment` J card), with the author as both the U card and
     /// the ticket's own `login` field, as Fossil's web form does.

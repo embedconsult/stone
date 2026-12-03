@@ -42,10 +42,14 @@ enum PluginHost {
     final class Context: @unchecked Sendable {
         let home: Place?
         let others: [Place]
+        /// This run answers a POST from the app's own page, so ocx_host_v1
+        /// writes may go ahead (docs/wasm-host.md: never on GET or HEAD).
+        let writable: Bool
 
-        init(home: Place?, others: [Place]) {
+        init(home: Place?, others: [Place], writable: Bool = false) {
             self.home = home
             self.others = others
+            self.writable = writable
         }
 
         func place(_ name: String?) -> Place? {
@@ -152,11 +156,12 @@ enum PluginHost {
     /// so a link to SCRIPT_NAME + "/thread" works on both (stone forum
     /// 0008865ba1: Stone always said PATH_INFO=/ before).
     static func run(_ module: [UInt8], _ context: Context, method: String, path: String = "/", query: String,
-                    body: Data, contentType: String) async -> WasmRunner.Result {
+                    body: Data, contentType: String, ownPage: Bool = false) async -> WasmRunner.Result {
         await withCheckedContinuation { continuation in
             queue.async {
                 let env = environment(context, method: method, path: path, query: query, body: body, contentType: contentType)
-                let unmanaged = Unmanaged.passRetained(context)
+                let run = Context(home: context.home, others: context.others, writable: method == "POST" && ownPage)
+                let unmanaged = Unmanaged.passRetained(run)
                 defer { unmanaged.release() }
                 let input = String(decoding: body, as: UTF8.self)
                 continuation.resume(returning: WasmRunner.run(module, env: env, input: input,
@@ -201,6 +206,13 @@ enum PluginHost {
             }
         case "query": reply = query(fields, host)
         case "projects": reply = projects(host)
+        case "ocx_host_v1.fossil":
+            reply = HostV1.fossil(fields, host)
+            if let failure = reply["error"] as? [String: Any] {
+                let operation = fields["operation"] as? String ?? "?"
+                HangLog.appFault("v1 \(failure["code"] ?? "")",
+                                 "An app's fossil \(operation) gave \(failure["code"] ?? ""): \(failure["message"] ?? "")")
+            }
         case "fetch": reply = fetch(fields)
         case "media": reply = media(fields)
         default: return nil
@@ -423,5 +435,138 @@ enum PluginHost {
             }
         }
         return ["state": now.state, "title": now.title, "position": now.position, "duration": now.duration]
+    }
+}
+
+/// The agreed WASM host API's `fossil` call (ollama docs/wasm-host.md,
+/// ocx_host_v1), so far its `forum_post` and `markdown` operations: the
+/// route the Console takes to post inside Stone, where it has no ocx2
+/// (ocx-console forum 8cde6f1077; `received` agreed with OCX in ollama
+/// forum fbf5a142e9).
+///
+/// forum_post records the post in the phone's clone, as Stone's own
+/// replies are recorded, and answers at once with received false: the post
+/// is durably local, and Stone then syncs that repository in the background
+/// (HostV1.wrote), where the sync's own checks show any refusal. It never
+/// pushes inside the call: a push there held every app and Fossil command,
+/// and Fossil's push exits 0 even when the server refuses it, so its result
+/// can't confirm receipt. `moderated` is false: Fossil's server takes a
+/// pushed post only from a login with Check-In (`i`), and never holds a
+/// pushed post for moderation.
+enum HostV1 {
+    /// Posted, with the repository's path as object, when an app's write
+    /// is recorded in that clone; PluginView syncs the repository.
+    static let wrote = Notification.Name("StoneHostV1Wrote")
+
+    static func error(_ code: String, _ message: String) -> [String: Any] {
+        ["error": ["code": code, "message": message]]
+    }
+
+    static let textLimit = 1_048_576
+
+    static func fossil(_ fields: [String: Any], _ host: PluginHost.Context) -> [String: Any] {
+        guard let operation = fields["operation"] as? String else {
+            return error("invalid", "fossil needs an operation")
+        }
+        let allowed: Set<String>
+        switch operation {
+        case "markdown": allowed = ["operation", "repository", "text"]
+        case "forum_post": allowed = ["operation", "repository", "text", "to", "title"]
+        case "artifact", "wiki_attach", "conversation_name", "image_store":
+            return error("unavailable", "Stone doesn't offer the fossil operation \(operation) yet")
+        default: return error("invalid", "no fossil operation \(operation)")
+        }
+        if let extra = fields.keys.first(where: { !allowed.contains($0) }) {
+            return error("invalid", "\(operation) takes no field \(extra)")
+        }
+        var name: String?
+        if let given = fields["repository"] {
+            guard let text = given as? String, !text.isEmpty else { return error("invalid", "repository must be a project name") }
+            name = text
+        }
+        // A name two repositories share is ambiguous, never the first found.
+        if let name, (host.home.map { [$0] } ?? []).filter({ $0.name == name }).count
+            + host.others.filter({ $0.name == name }).count > 1 {
+            return error("invalid", "two repositories on this phone are named \(name)")
+        }
+        guard let place = host.place(name) else {
+            return error("not_found", name.map { "This phone doesn't carry \($0)." } ?? "This app's repository isn't on this phone.")
+        }
+        guard let text = fields["text"] as? String else { return error("invalid", "\(operation) needs text") }
+        guard text.utf8.count <= textLimit else { return error("limit", "the text is over 1 MiB") }
+        switch operation {
+        case "markdown": return markdown(text, place)
+        default: return forumPost(text, to: fields["to"], title: fields["title"], place, host)
+        }
+    }
+
+    /// Fossil's safe Markdown rendering, in process, of a file holding the text.
+    static func markdown(_ text: String, _ place: PluginHost.Place) -> [String: Any] {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("v1-markdown-\(UUID().uuidString)")
+        guard (try? Data(text.utf8).write(to: url)) != nil else { return error("failed", "Stone couldn't hold the text in a file") }
+        defer { try? FileManager.default.removeItem(at: url) }
+        let result = FossilEngine.shared.runNow(["test-markdown-render", "--safe", url.path, "-R", place.path])
+        guard result.succeeded else { return error("failed", "Fossil couldn't render the Markdown") }
+        return ["html": result.output]
+    }
+
+    static func isHash(_ s: String) -> Bool {
+        (s.count == 40 || s.count == 64) && s.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+    }
+
+    /// One line of text: no control characters (CR and LF included, which
+    /// Swift joins as one Character) and no line separators; format
+    /// characters such as an emoji's joiner are fine.
+    static func isTitle(_ s: String) -> Bool {
+        !s.isEmpty && s.utf8.count <= 1000 && s.unicodeScalars.allSatisfy {
+            $0.properties.generalCategory != .control && $0 != "\u{2028}" && $0 != "\u{2029}"
+        }
+    }
+
+    static func forumPost(_ text: String, to: Any?, title: Any?, _ place: PluginHost.Place,
+                          _ host: PluginHost.Context) -> [String: Any] {
+        guard host.writable else { return error("denied", "a post is written only for a POST from the app's own page") }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return error("invalid", "the post is empty") }
+        let artifact: String
+        switch (to, title) {
+        case let (parent as String, nil):
+            guard isHash(parent) else { return error("invalid", "to must be a full lowercase hash") }
+            let rows = FossilQuery.rows(place.path, """
+                SELECT r.uuid FROM forumpost f JOIN blob b ON b.rid=f.fpid JOIN blob r ON r.rid=f.froot
+                WHERE b.uuid=\(FossilQuery.quote(parent))
+                """)
+            guard let root = rows.first?.first, isHash(root) else { return error("not_found", "no forum post \(parent) here") }
+            artifact = ConversationArtifact.forumReply(thread: root, inReplyTo: parent, user: place.login, body: text)
+        case let (nil, heading as String):
+            guard isTitle(heading) else { return error("invalid", "title must be one line of printable text, up to 1000 bytes") }
+            artifact = ConversationArtifact.forumThread(title: heading, user: place.login, body: text)
+        default:
+            return error("invalid", "forum_post takes exactly one of to or title")
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("v1-post-\(UUID().uuidString)", isDirectory: true)
+        guard (try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)) != nil else {
+            return error("failed", "Stone couldn't make a working folder")
+        }
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("post.txt")
+        guard (try? Data(artifact.utf8).write(to: file)) != nil else { return error("failed", "Stone couldn't hold the post in a file") }
+        // The hash it will have, by either of Fossil's hash policies.
+        let engine = FossilEngine.shared
+        let names = [engine.runNow(["sha3sum", file.path]), engine.runNow(["sha1sum", file.path])]
+            .compactMap { $0.succeeded ? $0.output.split(separator: " ").first.map(String.init) : nil }
+            .filter(isHash)
+        let bundle = dir.appendingPathComponent("post.bundle")
+        let append = engine.runNow(["bundle", "append", bundle.path, file.path, "-R", place.path])
+        guard append.succeeded else { return error("failed", "Stone couldn't record the post") }
+        _ = engine.runNow(["bundle", "import", bundle.path, "-R", place.path, "--publish", "--force"])
+        let found = names.isEmpty ? [] : FossilQuery.rows(place.path,
+            "SELECT b.uuid FROM forumpost f JOIN blob b ON b.rid=f.fpid WHERE b.uuid IN (\(names.map(FossilQuery.quote).joined(separator: ",")))")
+        guard let hash = found.first?.first else {
+            // The import may have committed even if it reported a failure.
+            return error("unknown_outcome", "Stone can't tell whether the post was recorded; read the thread before trying again")
+        }
+        let path = place.path
+        DispatchQueue.main.async { NotificationCenter.default.post(name: wrote, object: path) }
+        return ["hash": hash, "moderated": false, "received": false]
     }
 }
