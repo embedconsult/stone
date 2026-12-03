@@ -29,9 +29,8 @@ struct PluginView: View {
         // the repository's sync status shows any refusal (ocx_host_v1).
         .onReceive(NotificationCenter.default.publisher(for: HostV1.wrote)) { note in
             guard let path = note.object as? String,
-                  let repo = store.repos.first(where: { store.fileURL(for: $0).path == path }),
-                  !store.syncingRepos.contains(repo.id) else { return }
-            Task { _ = try? await store.sync(repo, trigger: .appPost) }
+                  let repo = store.repos.first(where: { store.fileURL(for: $0).path == path }) else { return }
+            store.syncAfterAppPost(repo)
         }
         .task {
             if let module = PluginHost.module(app) {

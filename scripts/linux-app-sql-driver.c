@@ -46,20 +46,6 @@ int main(int argc, char **argv) {
         free(out);
         return rc == 0 ? 0 : 1;
     }
-    if (argc == 3 && !strcmp(argv[1], "sha3")) {
-        /* The bridge's own SHA3-256 (forum_post's hash), as fossil sha3sum prints it. */
-        FILE *f = fopen(argv[2], "rb");
-        if (!f) return 2;
-        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-        unsigned char *b = malloc(n > 0 ? (size_t)n : 1);
-        if (!b || (n > 0 && fread(b, 1, (size_t)n, f) != (size_t)n)) return 2;
-        fclose(f);
-        char out[65];
-        stone_sha3_256_hex(b, (size_t)n, out);
-        printf("%s\n", out);
-        free(b);
-        return 0;
-    }
     if (argc == 5 && !strcmp(argv[1], "markdown")) {
         /* The Console's other import with input: Fossil's markdown render of
          * a file, in process, N times; each must render and none may abort. */

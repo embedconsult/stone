@@ -309,6 +309,7 @@ struct VerifyView: View {
         session.auto.append(await appReadsPost())
         session.auto.append(failedFetchSaysWhy())
         session.auto.append(await hostV1Writes())
+        session.auto.append(await serverConfirmsArtifacts())
         session.auto.append(ocxMessagesAgree())
         session.auto.append(contentsOf: await appsRun())
         session.auto.append(contentsOf: await syncsShowTruth())
@@ -418,6 +419,38 @@ struct VerifyView: View {
         return outcome
     }
 
+    /// The read-back that confirms an app's post reached the server
+    /// (RepoStore.confirmAppPosts): the first repository with a server
+    /// says it has the newest check-in this clone received from it, and
+    /// lacks a made-up hash.
+    private func serverConfirmsArtifacts() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "The server confirms a post it has and denies one it lacks")
+        guard let repo = store.repos.first(where: { !($0.remoteURL ?? "").isEmpty && CredentialStore.password(for: $0.id) != nil }),
+              let session = RemoteSession(remoteURL: repo.remoteURL ?? "", password: CredentialStore.password(for: repo.id)) else {
+            outcome.passed = nil
+            outcome.detail = "no repository with a server and a saved password on this phone"
+            return outcome
+        }
+        let path = store.fileURL(for: repo).path
+        guard let newest = FossilQuery.rows(path, "SELECT b.uuid FROM event e JOIN blob b ON b.rid=e.objid JOIN rcvfrom r ON r.rcvid=b.rcvid WHERE e.type='ci' AND r.ipaddr IS NOT NULL AND r.ipaddr<>'' ORDER BY e.mtime DESC LIMIT 1").first?.first else {
+            outcome.passed = nil
+            outcome.detail = "\(repo.name) has no check-in received from its server"
+            return outcome
+        }
+        let madeUp = String(repeating: "0", count: 63) + "1"
+        do {
+            let has = try await session.hasArtifact(newest)
+            let lacks = try await session.hasArtifact(madeUp)
+            let push = await session.canCheckIn()
+            outcome.passed = has && !lacks
+            outcome.detail = "\(repo.name): has its newest check-in \(has), has a made-up hash \(lacks); may push \(push.map { String($0) } ?? "not said")"
+        } catch {
+            outcome.passed = false
+            outcome.detail = "\(repo.name): \(error.localizedDescription)"
+        }
+        return outcome
+    }
+
     /// OCX's own cases for its message finder (ollama spec/ocx/messages_spec.cr,
     /// the envelope ones), run against Stone's port, so both hosts refuse
     /// the same post text (forum_post; ollama forum 3038d455df).
@@ -463,7 +496,6 @@ struct VerifyView: View {
             ("```json\u{0C}\n\(stop)\n```\n", true),
             ("```a`\u{0301}\n```json\n\(stop)\n```\n", true),
             ("```json\n" + #"{"ocx": 2, "re": "a", "stop": {"s": "\ud800"}}"# + "\n```\n", false),
-            (HostV1.asFossilTakesIt("    ```json\n\(stop)\n```\n"), true),
         ]
         for version in [#""2""#, "2.0", "1", "3", "null"] {
             cases.append((post(#"{"ocx": \#(version), "re": "abc", "stop": {}}"#), false))
@@ -477,33 +509,45 @@ struct VerifyView: View {
         return outcome
     }
 
-    /// ocx_host_v1's fossil forum_post and markdown, without writing to any
-    /// server (ollama docs/wasm-host.md; forum 3038d455df): on a new
-    /// repository with no server, a POST run's post is unavailable and
-    /// nothing is written; a GET run is denied; text holding an OCX message
-    /// is invalid; an unknown operation is invalid; markdown renders a link.
-    /// Posting itself goes to the server and is the hand check.
+    /// ocx_host_v1's fossil forum_post and markdown, as the Console will
+    /// post inside Stone (ollama docs/wasm-host.md; received agreed in ollama
+    /// forum fbf5a142e9): on a new repository with no server, a POST run
+    /// starts a thread and replies in it, each found again in the forum
+    /// under the hash given, received false; a GET run is refused; text
+    /// holding an OCX message is invalid and writes nothing; markdown renders
+    /// a link.
     private func hostV1Writes() async -> VerifyOutcome {
-        var outcome = VerifyOutcome(name: "An app's forum_post refuses what it must, writes nothing without a server, and markdown renders")
+        var outcome = VerifyOutcome(name: "An app's forum_post starts a thread and replies, only on a POST, refuses an OCX message, and markdown renders")
         let path = FileManager.default.temporaryDirectory.appendingPathComponent("v1-\(UUID().uuidString).fossil").path
-        defer { try? FileManager.default.removeItem(atPath: path) }
+        defer {
+            AppPosts.clear(URL(fileURLWithPath: path).lastPathComponent)
+            try? FileManager.default.removeItem(atPath: path)
+        }
         _ = await FossilEngine.shared.run(["init", path])
         let place = PluginHost.Place(name: "v1-check", path: path, login: "stone", code: PluginHost.projectCode(path))
         let post = PluginHost.Context(home: place, others: [], writable: true)
         let get = PluginHost.Context(home: place, others: [], writable: false)
         let (summary, ok) = await Task.detached { () -> (String, Bool) in
-            func code(_ r: [String: Any]) -> String { ((r["error"] as? [String: Any])?["code"] as? String) ?? "none" }
-            let offline = HostV1.fossil(["operation": "forum_post", "title": "Verify", "text": "First"], post)
-            let refused = HostV1.fossil(["operation": "forum_post", "title": "Verify", "text": "First"], get)
+            let thread = HostV1.fossil(["operation": "forum_post", "title": "Verify", "text": "First"], post)
+            guard let first = thread["hash"] as? String else { return ("thread: \(thread)", false) }
+            let reply = HostV1.fossil(["operation": "forum_post", "to": first, "text": "Second"], post)
+            guard let second = reply["hash"] as? String else { return ("reply: \(reply)", false) }
+            let refused = HostV1.fossil(["operation": "forum_post", "to": first, "text": "Third"], get)
             let message = "```json\n{\"ocx\": 2, \"re\": \"abc\", \"stop\": {}}\n```\n"
-            let envelope = HostV1.fossil(["operation": "forum_post", "title": "Verify", "text": message], post)
+            let envelope = HostV1.fossil(["operation": "forum_post", "to": first, "text": message], post)
             let unknown = HostV1.fossil(["operation": "forum_delete", "text": "x"], post)
+            let blank = HostV1.fossil(["operation": "forum_post", "title": "   ", "text": "x"], post)
             let html = HostV1.fossil(["operation": "markdown", "text": "A [link](https://example.com)"], post)["html"] as? String ?? ""
-            let written = FossilQuery.rows(path, "SELECT count(*) FROM event WHERE type='f'").first?.first ?? "?"
-            let codes = (code(offline), code(refused), code(envelope), code(unknown))
+            let both = FossilQuery.rows(path, "SELECT count(*) FROM forumpost f JOIN blob b ON b.rid=f.fpid WHERE b.uuid IN ('\(first)','\(second)')")
+            let found = both.first?.first == "2"
+            let posts = FossilQuery.rows(path, "SELECT count(*) FROM event WHERE type='f'").first?.first ?? "?"
+            let invalid = ((envelope["error"] as? [String: Any])?["code"] as? String) == "invalid" && posts == "2"
+            let others = [unknown, blank].allSatisfy { (($0["error"] as? [String: Any])?["code"] as? String) == "invalid" }
+            let unsent = (thread["received"] as? Bool) == false && (reply["received"] as? Bool) == false
+            let denied = ((refused["error"] as? [String: Any])?["code"] as? String) == "denied"
             let rendered = html.contains("<a href=\"https://example.com\">link</a>")
-            return ("no server \(codes.0), GET \(codes.1), OCX message \(codes.2), unknown \(codes.3), posts written \(written), markdown \(rendered)",
-                    codes == ("unavailable", "denied", "invalid", "invalid") && written == "0" && rendered)
+            return ("found \(found), received false \(unsent), GET refused \(denied), OCX message refused \(invalid) (posts \(posts)), unknown operation and blank title invalid \(others), markdown \(rendered)",
+                    found && unsent && denied && invalid && others && rendered)
         }.value
         outcome.passed = ok
         outcome.detail = summary
