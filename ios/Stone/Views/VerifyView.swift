@@ -576,7 +576,7 @@ struct VerifyView: View {
     /// text by Fossil's content() through the app reader, then rendered by
     /// `fossil test-markdown-render --safe -` with the text as input.
     private func appReadsPost() async -> VerifyOutcome {
-        var outcome = VerifyOutcome(name: "An app reads an artifact with content() and renders Markdown it passes as input")
+        var outcome = VerifyOutcome(name: "An app reads an artifact with content(), renders Markdown it passes as input, and can't put an option first")
         guard let repo = store.repos.first else {
             outcome.passed = nil
             outcome.detail = "no repositories on this phone"
@@ -585,18 +585,26 @@ struct VerifyView: View {
         let place = PluginHost.place(repo, store)
         let context = PluginHost.Context(home: place, others: [])
         let script = ".mode json\nSELECT CAST(content(uuid) AS TEXT) AS c FROM blob WHERE rid=(SELECT objid FROM event WHERE type='ci' ORDER BY (objid IN (SELECT rid FROM delta)) DESC, mtime DESC LIMIT 1);\n"
-        let (read, html, error) = await Task.detached { () -> (String, String, String) in
+        let (read, html, error, optionsRefused) = await Task.detached { () -> (String, String, String, Bool) in
             let read = PluginHost.sql(["sql", "--readonly"], input: script, path: place.path)
             let render = PluginHost.fossil(["args": ["test-markdown-render", "--safe", "-"],
                                             "input": "A [link](https://example.com)\n", "repository": place.name], context)
+            // An option before the command is refused (Fossil reads global
+            // options there, so "--utc sql" reached its own sql). Harmless
+            // commands, in case a build lets them through.
+            let leading: [[String]] = [["--utc", "version"], ["--localtime", "version"], ["-U", "x", "version"], ["-"]]
+            let refused = leading.allSatisfy {
+                (PluginHost.fossil(["args": $0, "repository": place.name], context)["error"] as? String) == "The command comes first, before any option."
+            }
             return ((read["output"] as? String ?? "") + (read["error"] as? String ?? ""),
-                    render["output"] as? String ?? "", render["error"] as? String ?? "")
+                    render["output"] as? String ?? "", render["error"] as? String ?? "", refused)
         }.value
         let readOK = read.contains("D 20") && read.contains("Z ")
         let renderOK = html.contains("<a href=\"https://example.com\">link</a>")
-        outcome.passed = readOK && renderOK
+        outcome.passed = readOK && renderOK && optionsRefused
         outcome.detail = (readOK ? "content() read a check-in of \(repo.name)" : "content() gave: \(read.prefix(120))")
             + "; " + (renderOK ? "the Markdown rendered" : "the render gave: \((error.isEmpty ? html : error).prefix(120))")
+            + "; options before the command refused \(optionsRefused)"
         return outcome
     }
 
