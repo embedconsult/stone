@@ -34,11 +34,6 @@ enum PluginHost {
         let code: String
         /// Its server's web address, without credentials; empty with no server.
         var url: String = ""
-        /// The remote as saved (its login, no password), and the repository's
-        /// id for its password: for forum_post on the server. Never given to
-        /// an app.
-        var remote: String = ""
-        var repoID: UUID?
     }
 
     /// What a run's imports may reach: the app's project's repository, if
@@ -139,8 +134,7 @@ enum PluginHost {
         let path = store.fileURL(for: repo).path
         return Place(name: label(remoteURL: repo.remoteURL, fileName: repo.fileName),
                      path: path, login: ConversationStore.login(for: repo), code: projectCode(path),
-                     url: RemoteSiteView.siteURL(repo)?.absoluteString ?? "",
-                     remote: repo.remoteURL ?? "", repoID: repo.id)
+                     url: RemoteSiteView.siteURL(repo)?.absoluteString ?? "")
     }
 
     /// The app's repository is the one place whose project code is exactly
@@ -450,17 +444,23 @@ enum PluginHost {
 /// (ocx-console forum 8cde6f1077; `received` agreed with OCX in ollama
 /// forum fbf5a142e9).
 ///
-/// forum_post posts through the server's own checked path, signed in as
-/// the repository's login (RemoteSession.forumPost: Fossil's forume2 or
-/// forumnew), which applies forum write rights, parent visibility and
-/// moderation; the hash is read back from the server, so received is true.
-/// With no server, no saved login or no connection it is unavailable, and
-/// nothing is written on the phone (agreed with OCX, ollama forum
-/// 3038d455df). Text holding an OCX message is refused, as ocx2 post
-/// refuses it. A sync then brings the post into the phone's copy.
+/// forum_post records the post in the phone's clone, as Stone's own
+/// replies are recorded, and answers at once with received false: the post
+/// is durably local, and Stone then syncs that repository in the background
+/// (HostV1.wrote), as every OCX node publishes; after the sync Stone reads
+/// the exact hash back from the server (RepoStore.confirmAppPosts) and shows
+/// a post that never arrives as a failed sync with its cause (maintainer,
+/// ocx-console forum ef67c17ab7 and c75f77ce70). Text holding an OCX
+/// message is refused, as ocx2 post refuses it (ollama forum 3038d455df).
+/// It never
+/// pushes inside the call: a push there held every app and Fossil command,
+/// and Fossil's push exits 0 even when the server refuses it, so its result
+/// can't confirm receipt. `moderated` is false: Fossil's server takes a
+/// pushed post only from a login with Check-In (`i`), and never holds a
+/// pushed post for moderation.
 enum HostV1 {
-    /// Posted, with the repository's path as object, when an app's post
-    /// is on the server; PluginView syncs the repository to bring it down.
+    /// Posted, with the repository's path as object, when an app's write
+    /// is recorded in that clone; PluginView syncs the repository.
     static let wrote = Notification.Name("StoneHostV1Wrote")
 
     static func error(_ code: String, _ message: String) -> [String: Any] {
@@ -528,143 +528,98 @@ enum HostV1 {
         }
     }
 
-    /// Text as Fossil's forum handler takes it (cgi_parameter_trimmed):
-    /// leading and trailing whitespace dropped and CR LF made LF, so the OCX
-    /// check reads exactly what the server will save.
-    static func asFossilTakesIt(_ text: String) -> String {
-        var bytes = Array(text.utf8)
-        let isSpace: (UInt8) -> Bool = { [0x20, 0x09, 0x0A, 0x0B, 0x0C, 0x0D].contains($0) }
-        var out: [UInt8] = []
-        out.reserveCapacity(bytes.count)
-        var i = 0
-        while i < bytes.count, isSpace(bytes[i]) { i += 1 }
-        while i < bytes.count {
-            if bytes[i] == 0x0D, i + 1 < bytes.count, bytes[i + 1] == 0x0A { i += 1; continue }
-            out.append(bytes[i])
-            i += 1
-        }
-        while let last = out.last, isSpace(last) { out.removeLast() }
-        bytes = out
-        return String(decoding: bytes, as: UTF8.self)
-    }
-
-    static func forumPost(_ given: String, to: Any?, title: Any?, _ place: PluginHost.Place,
+    static func forumPost(_ text: String, to: Any?, title: Any?, _ place: PluginHost.Place,
                           _ host: PluginHost.Context) -> [String: Any] {
         guard host.writable else { return error("denied", "a post is written only for a POST from the app's own page") }
-        // Fossil stops reading a form field at a NUL, so it would save less than was checked.
-        guard !given.utf8.contains(0) else { return error("invalid", "the post holds a NUL character") }
-        let text = asFossilTakesIt(given)
-        guard !text.isEmpty else { return error("invalid", "the post is empty") }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return error("invalid", "the post is empty") }
+        // Fossil's own readers stop at a NUL, so readers would see less than was checked.
+        guard !text.utf8.contains(0) else { return error("invalid", "the post holds a NUL character") }
+        // The body is stored exactly as given (the W card), so this reads what OCX will read.
         guard !OCXMessages.holdsMessage(text) else {
             return error("invalid", "forum_post writes no OCX message: that is OCX's own to write")
         }
-        let target: (parent: String?, heading: String?)
+        let artifact: String
         switch (to, title) {
-        case let (hash as String, nil):
-            guard isHash(hash) else { return error("invalid", "to must be a full lowercase hash") }
-            target = (hash, nil)
-        case let (nil, line as String):
-            let heading = asFossilTakesIt(line)
-            guard !line.utf8.contains(0), isTitle(heading) else {
-                return error("invalid", "title must be one line of text, up to 1000 bytes")
-            }
-            target = (nil, heading)
+        case let (parent as String, nil):
+            guard isHash(parent) else { return error("invalid", "to must be a full lowercase hash") }
+            let rows = FossilQuery.rows(place.path, """
+                SELECT r.uuid FROM forumpost f JOIN blob b ON b.rid=f.fpid JOIN blob r ON r.rid=f.froot
+                WHERE b.uuid=\(FossilQuery.quote(parent))
+                """)
+            guard let root = rows.first?.first, isHash(root) else { return error("not_found", "no forum post \(parent) here") }
+            artifact = ConversationArtifact.forumReply(thread: root, inReplyTo: parent, user: place.login, body: text)
+        case let (nil, heading as String):
+            guard isTitle(heading), !heading.trimmingCharacters(in: .whitespaces).isEmpty else { return error("invalid", "title must be one line of printable text, up to 1000 bytes") }
+            artifact = ConversationArtifact.forumThread(title: heading, user: place.login, body: text)
         default:
             return error("invalid", "forum_post takes exactly one of to or title")
         }
-        guard !place.remote.isEmpty, let id = place.repoID,
-              let session = RemoteSession(remoteURL: place.remote, password: CredentialStore.password(for: id)) else {
-            return error("unavailable", "\(place.name) has no server to post to from this phone")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("v1-post-\(UUID().uuidString)", isDirectory: true)
+        guard (try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)) != nil else {
+            return error("failed", "Stone couldn't make a working folder")
         }
-        // The server's own forum handler checks rights and moderation, so
-        // Stone posts there and waits at most ten seconds for it.
-        final class Outcome: @unchecked Sendable {
-            let lock = NSLock()
-            var sent = false
-            var gaveUp = false
-            var reply: [String: Any]?
-            /// Whether the POST may go out: never once the caller gave up.
-            func send() -> Bool { lock.lock(); defer { lock.unlock() }; if gaveUp { return false }; sent = true; return true }
-            /// Gives up; whether the POST had already gone out.
-            func giveUp() -> Bool { lock.lock(); defer { lock.unlock() }; gaveUp = true; return sent }
-            func set(_ r: [String: Any]) { lock.lock(); reply = r; lock.unlock() }
-            var wasSent: Bool { lock.lock(); defer { lock.unlock() }; return sent }
-            var answer: [String: Any]? { lock.lock(); defer { lock.unlock() }; return reply }
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("post.txt")
+        guard (try? Data(artifact.utf8).write(to: file)) != nil else { return error("failed", "Stone couldn't hold the post in a file") }
+        // The hash it will have, by either of Fossil's hash policies.
+        let engine = FossilEngine.shared
+        let names = [engine.runNow(["sha3sum", file.path]), engine.runNow(["sha1sum", file.path])]
+            .compactMap { $0.succeeded ? $0.output.split(separator: " ").first.map(String.init) : nil }
+            .filter(isHash)
+        let bundle = dir.appendingPathComponent("post.bundle")
+        let append = engine.runNow(["bundle", "append", bundle.path, file.path, "-R", place.path])
+        guard append.succeeded else { return error("failed", "Stone couldn't record the post") }
+        _ = engine.runNow(["bundle", "import", bundle.path, "-R", place.path, "--publish", "--force"])
+        let found = names.isEmpty ? [] : FossilQuery.rows(place.path,
+            "SELECT b.uuid FROM forumpost f JOIN blob b ON b.rid=f.fpid WHERE b.uuid IN (\(names.map(FossilQuery.quote).joined(separator: ",")))")
+        guard let hash = found.first?.first else {
+            // The import may have committed even if it reported a failure.
+            return error("unknown_outcome", "Stone can't tell whether the post was recorded; read the thread before trying again")
         }
-        let outcome = Outcome()
-        let finished = DispatchSemaphore(value: 0)
         let path = place.path
-        let name = place.name
-        let task = Task {
-            defer { finished.signal() }
-            do {
-                guard let rights = try await session.forumRights() else {
-                    outcome.set(HostV1.error("unavailable", "\(name)'s server doesn't say what this login may do"))
-                    return
-                }
-                guard rights.writeForum else {
-                    outcome.set(HostV1.error("denied", "this login may not write in \(name)'s forum")); return
-                }
-                guard rights.read else {
-                    // raw/HASH needs Read (o); without it the hash can't be named.
-                    outcome.set(HostV1.error("denied", "this login lacks Read (o) on \(name), which Stone needs to name the post's hash")); return
-                }
-                if let parent = target.parent {
-                    guard rights.readForum, try await session.showsForumPost(parent) else {
-                        outcome.set(HostV1.error("not_found", "this login can't see that post on \(name)'s server")); return
-                    }
-                }
-                let answer = try await session.forumPost(parent: target.parent, title: target.heading, text: text,
-                                                         sending: { outcome.send() })
-                switch answer {
-                case .refused(let why): outcome.set(HostV1.error("denied", "the server didn't save the post: \(why)"))
-                case .noParent: outcome.set(HostV1.error("not_found", "the server has no forum post to reply to there"))
-                case .posted(let prefix):
-                    guard let bytes = try await session.artifact(prefix), let hash = fullHash(bytes, prefix: prefix) else {
-                        outcome.set(HostV1.error("unknown_outcome", "the server took the post but Stone couldn't read its hash back; read the thread before trying again"))
-                        return
-                    }
-                    outcome.set(["hash": hash, "moderated": rights.moderated, "received": true])
-                }
-            } catch RemoteSession.RemoteError.notAuthenticated {
-                outcome.set(outcome.wasSent
-                    ? HostV1.error("unknown_outcome", "the server stopped accepting this login after the post was sent; read the thread before trying again")
-                    : HostV1.error("denied", "\(name)'s server refused this login"))
-            } catch {
-                outcome.set(outcome.wasSent
-                    ? HostV1.error("unknown_outcome", "the post was sent but no answer came (\(error.localizedDescription)); read the thread before trying again")
-                    : HostV1.error("unavailable", "Stone couldn't reach \(name)'s server: \(error.localizedDescription)"))
-            }
-        }
-        if finished.wait(timeout: .now() + 10) == .timedOut {
-            let sent = outcome.giveUp()
-            task.cancel()
-            return sent
-                ? error("unknown_outcome", "the server didn't answer within 10 s after the post was sent; read the thread before trying again")
-                : error("limit", "the server didn't answer within 10 s; nothing was sent")
-        }
-        let reply = outcome.answer ?? error("failed", "Stone lost the server's answer")
-        if reply["hash"] != nil {
-            // The post is on the server; a sync brings it into the phone's copy.
-            DispatchQueue.main.async { NotificationCenter.default.post(name: wrote, object: path) }
-        }
-        return reply
-    }
-
-    /// The full hash of artifact bytes the server served for `prefix`, by
-    /// either of Fossil's hash policies, or nil if neither starts with it.
-    /// Computed here, outside the Fossil lock a sync may hold.
-    static func fullHash(_ bytes: Data, prefix: String) -> String? {
-        var sha3 = [CChar](repeating: 0, count: 65)
-        bytes.withUnsafeBytes { raw in
-            stone_sha3_256_hex(raw.bindMemory(to: UInt8.self).baseAddress, raw.count, &sha3)
-        }
-        let three = String(cString: sha3)
-        let one = Insecure.SHA1.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-        return [three, one].first { $0.hasPrefix(prefix) }
+        AppPosts.add(hash, URL(fileURLWithPath: path).lastPathComponent)
+        DispatchQueue.main.async { NotificationCenter.default.post(name: wrote, object: path) }
+        return ["hash": hash, "moderated": false, "received": false]
     }
 }
 
+/// App posts recorded on this phone that the server hasn't yet confirmed,
+/// by repository file name (stable across app updates, unlike the
+/// container path), kept across launches; RepoStore.confirmAppPosts
+/// checks them after each sync of that repository.
+enum AppPosts {
+    private static let key = "StoneAppPostsPending"
+    private static let lock = NSLock()
+
+    static func clear(_ path: String) {
+        lock.lock(); defer { lock.unlock() }
+        var all = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        all.removeValue(forKey: path)
+        UserDefaults.standard.set(all, forKey: key)
+    }
+
+    static func pending(_ path: String) -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        return (UserDefaults.standard.dictionary(forKey: key)?[path] as? [String]) ?? []
+    }
+
+    static func add(_ hash: String, _ path: String) {
+        lock.lock(); defer { lock.unlock() }
+        var all = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        var list = (all[path] as? [String]) ?? []
+        if !list.contains(hash) { list.append(hash) }
+        all[path] = list
+        UserDefaults.standard.set(all, forKey: key)
+    }
+
+    static func remove(_ hash: String, _ path: String) {
+        lock.lock(); defer { lock.unlock() }
+        var all = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        let list = ((all[path] as? [String]) ?? []).filter { $0 != hash }
+        if list.isEmpty { all.removeValue(forKey: path) } else { all[path] = list }
+        UserDefaults.standard.set(all, forKey: key)
+    }
+}
 /// OCX protocol 2's message finder, ported from OCX's Messages.find
 /// (ollama src/ocx/messages.cr, its cases in spec/ocx/messages_spec.cr),
 /// so forum_post refuses text holding an OCX message as ocx2 post does
