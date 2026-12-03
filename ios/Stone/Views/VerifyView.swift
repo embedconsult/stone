@@ -309,6 +309,7 @@ struct VerifyView: View {
         session.auto.append(await appReadsPost())
         session.auto.append(failedFetchSaysWhy())
         session.auto.append(await hostV1Writes())
+        session.auto.append(await serverConfirmsArtifacts())
         session.auto.append(contentsOf: await appsRun())
         session.auto.append(contentsOf: await syncsShowTruth())
 
@@ -417,6 +418,37 @@ struct VerifyView: View {
         return outcome
     }
 
+    /// The read-back that confirms an app's post reached the server
+    /// (RepoStore.confirmAppPosts): the first repository with a server
+    /// says it has the newest check-in this clone received from it, and
+    /// lacks a made-up hash.
+    private func serverConfirmsArtifacts() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "The server confirms a post it has and denies one it lacks")
+        guard let repo = store.repos.first(where: { !($0.remoteURL ?? "").isEmpty && CredentialStore.password(for: $0.id) != nil }),
+              let session = RemoteSession(remoteURL: repo.remoteURL ?? "", password: CredentialStore.password(for: repo.id)) else {
+            outcome.passed = nil
+            outcome.detail = "no repository with a server and a saved password on this phone"
+            return outcome
+        }
+        let path = store.fileURL(for: repo).path
+        guard let newest = FossilQuery.rows(path, "SELECT b.uuid FROM event e JOIN blob b ON b.rid=e.objid JOIN rcvfrom r ON r.rcvid=b.rcvid WHERE e.type='ci' AND r.ipaddr IS NOT NULL AND r.ipaddr<>'' ORDER BY e.mtime DESC LIMIT 1").first?.first else {
+            outcome.passed = nil
+            outcome.detail = "\(repo.name) has no check-in received from its server"
+            return outcome
+        }
+        let madeUp = String(repeating: "0", count: 63) + "1"
+        do {
+            let has = try await session.hasArtifact(newest)
+            let lacks = try await session.hasArtifact(madeUp)
+            let push = await session.canCheckIn()
+            outcome.passed = has && !lacks
+            outcome.detail = "\(repo.name): has its newest check-in \(has), has a made-up hash \(lacks); may push \(push.map { String($0) } ?? "not said")"
+        } catch {
+            outcome.passed = false
+            outcome.detail = "\(repo.name): \(error.localizedDescription)"
+        }
+        return outcome
+    }
     /// ocx_host_v1's fossil forum_post and markdown, as the Console will
     /// post inside Stone (ollama docs/wasm-host.md; received agreed in ollama
     /// forum fbf5a142e9): on a new repository with no server, a POST run
@@ -426,7 +458,10 @@ struct VerifyView: View {
     private func hostV1Writes() async -> VerifyOutcome {
         var outcome = VerifyOutcome(name: "An app's forum_post starts a thread and replies, only on a POST, and markdown renders")
         let path = FileManager.default.temporaryDirectory.appendingPathComponent("v1-\(UUID().uuidString).fossil").path
-        defer { try? FileManager.default.removeItem(atPath: path) }
+        defer {
+            AppPosts.clear(URL(fileURLWithPath: path).lastPathComponent)
+            try? FileManager.default.removeItem(atPath: path)
+        }
         _ = await FossilEngine.shared.run(["init", path])
         let place = PluginHost.Place(name: "v1-check", path: path, login: "stone", code: PluginHost.projectCode(path))
         let post = PluginHost.Context(home: place, others: [], writable: true)
