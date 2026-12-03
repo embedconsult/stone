@@ -126,6 +126,18 @@ void stone_fossil_server_stop(void);
 int stone_fossil_query(const char *repo_path, const char *sql, char **out_text);
 
 /*
+ * An app's `fossil sql`, answered without running Fossil's shell (forum
+ * b8f7b45dab: Fossil's sql command aborts the app after about ten runs in
+ * process). Runs each statement in `sql` on a read-only connection of its
+ * own, as stone_fossil_query, and formats the rows as the SQLite shell's
+ * mode `mode` does: "list", "json" or "quote" (Fossil sql's default).
+ * Returns 0 with the output in *out_text, or -1 with an "Error: ..." line
+ * there. Either way the caller free()s *out_text.
+ */
+int stone_fossil_query_shell(const char *repo_path, const char *sql, const char *mode,
+                             char **out_text);
+
+/*
  * Answer one console card: the JSON of a card/NAME wiki page, read across
  * every clone named, as OCX's `card` tool answers it (ollama, "Console
  * plan", "Cards: data, not code"; scripts/linux-cards-driver.c checks it

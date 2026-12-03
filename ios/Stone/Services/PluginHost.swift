@@ -219,6 +219,10 @@ enum PluginHost {
             return ["status": 1, "output": "", "error": "This phone doesn't carry that repository."]
         }
         var args = (fields["args"] as? [Any])?.compactMap { $0 as? String } ?? []
+        // Fossil runs `sqlite3` for any unique prefix of it, "sql" included.
+        if let first = args.first, first.count >= 2, "sqlite3".hasPrefix(first) {
+            return sql(args, input: fields["input"] as? String ?? "", path: place.path)
+        }
         var file: URL?
         if let encoded = fields["file"] as? String, let bytes = Data(base64Encoded: encoded) {
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("plugin-file-\(UUID().uuidString)")
@@ -229,14 +233,7 @@ enum PluginHost {
         }
         defer { if let file { try? FileManager.default.removeItem(at: file) } }
         if let input = fields["input"] as? String, !input.isEmpty {
-            // Stone runs Fossil in process, with no stdin: a `fossil sql`
-            // script becomes the SQL shell's arguments. Dropping it gave the
-            // Console an empty project code and its 404 "serves only the
-            // ocx-console repository" (ocx-console forum dc5df762b2).
-            guard args.first == "sql" else {
-                return ["status": 1, "output": "", "error": "Stone takes input only for fossil sql."]
-            }
-            args += sqlArguments(input)
+            return ["status": 1, "output": "", "error": "Stone takes input only for fossil sql."]
         }
         if let problem = ensureUser(place) {
             return ["status": 1, "output": "", "error": problem]
@@ -244,6 +241,44 @@ enum PluginHost {
         let result = FossilEngine.shared.runNow(args + ["-U", place.login, "-R", place.path])
         return ["status": Int(result.exitCode), "output": result.succeeded ? result.output : "",
                 "error": result.succeeded ? "" : result.output]
+    }
+
+    /// An app's `fossil sql`, answered by Stone's read-only reader
+    /// (stone_fossil_query_shell), never by Fossil's own sql command: in
+    /// this process that aborts Stone at about its 11th run ("too many
+    /// db_protect() calls") and its sqlite3_shutdown() crashes readers on
+    /// other threads (forum b8f7b45dab: opening the Console closed Stone).
+    /// The commands are the shell's: the arguments after `sql` that aren't
+    /// options, then the script's (sqlArguments, since there is no stdin).
+    /// ".mode list|json|quote" sets the format, quote by default as Fossil
+    /// sets it; any other dot-command is refused. It only reads.
+    static func sql(_ args: [String], input: String, path: String) -> [String: Any] {
+        var commands: [String] = []
+        var rest = args.dropFirst().makeIterator()
+        while let arg = rest.next() {
+            if ["-R", "--repository", "-U", "--user"].contains(arg) { _ = rest.next(); continue }
+            if !arg.hasPrefix("-") { commands.append(arg) }
+        }
+        commands += sqlArguments(input)
+        var mode = "quote"
+        var output = ""
+        for command in commands {
+            if command.hasPrefix(".") {
+                let words = command.split(separator: " ").map(String.init)
+                guard words.count == 2, words[0] == ".mode" else {
+                    return ["status": 1, "output": "", "error": "Stone answers an app's sql with .mode only, not \(command)"]
+                }
+                mode = words[1]
+                continue
+            }
+            var outPtr: UnsafeMutablePointer<CChar>? = nil
+            let rc = stone_fossil_query_shell(path, command, mode, &outPtr)
+            let text = outPtr.map { String(cString: $0) } ?? ""
+            if let p = outPtr { free(p) }
+            if rc != 0 { return ["status": 1, "output": "", "error": text] }
+            output += text
+        }
+        return ["status": 0, "output": output, "error": ""]
     }
 
     /// -U needs the login in the clone's own user table; adding it there is
@@ -259,7 +294,7 @@ enum PluginHost {
             sql = []
         }
         for line in script.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
-            if line.hasPrefix(".") { flush(); out.append(line.trimmingCharacters(in: .whitespaces)) } else { sql.append(line) }
+            if line.hasPrefix(".") { flush(); out.append(line.trimmingCharacters(in: .whitespacesAndNewlines)) } else { sql.append(line) }
         }
         flush()
         return out

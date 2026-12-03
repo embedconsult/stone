@@ -213,3 +213,7 @@ echo "PASS: reads wait out a write, and no read's error reaches the writer's out
 echo
 echo "Stalled sync (forum bf03cfb54e): a sync with no data from its server ends and says why..."
 bash "${REPO_ROOT}/scripts/linux-stuck-sync-test.sh"
+
+echo
+echo "App sql (forum b8f7b45dab): an app's fossil sql is answered without Fossil's shell, and never ends Stone..."
+bash "${REPO_ROOT}/scripts/linux-app-sql-test.sh"
