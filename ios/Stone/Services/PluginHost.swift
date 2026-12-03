@@ -244,6 +244,14 @@ enum PluginHost {
         if args.contains(where: { $0 == "--args" || $0.hasPrefix("--args=") }) {
             return ["status": 1, "output": "", "error": "Stone doesn't take --args from an app."]
         }
+        // Fossil takes its global options (--utc, --chdir DIR, -U X, ...)
+        // anywhere before the command, so ["--utc", "sql", ...] would pass
+        // the check below and run Fossil's own sql in process, writable and
+        // with .shell. An app names its command first (wasm-runtime's
+        // report, from run 6b3bb44abc's review of its W.21).
+        if let first = args.first, first.hasPrefix("-") {
+            return ["status": 1, "output": "", "error": "The command comes first, before any option."]
+        }
         // Fossil runs `sqlite3` for any unique prefix of it, "sql" included.
         if let first = args.first, first.count >= 2, "sqlite3".hasPrefix(first) {
             return sql(args, input: fields["input"] as? String ?? "", path: place.path)
