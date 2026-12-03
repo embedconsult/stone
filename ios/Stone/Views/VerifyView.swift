@@ -307,6 +307,7 @@ struct VerifyView: View {
         session.auto.append(await stalledSyncEnds())
         session.auto.append(await appSqlAnswers())
         session.auto.append(await appReadsPost())
+        session.auto.append(failedFetchSaysWhy())
         session.auto.append(contentsOf: await appsRun())
         session.auto.append(contentsOf: await syncsShowTruth())
 
@@ -415,6 +416,19 @@ struct VerifyView: View {
         return outcome
     }
 
+    /// A run that traps while answering a page's fetch answers with JSON
+    /// {"error": why}, so the page can say why (ocx-console forum
+    /// 8cde6f1077: "Couldn't post the message." with no cause).
+    private func failedFetchSaysWhy() -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "A failed app run tells the page's fetch why, as JSON")
+        let trapped = WasmRunner.Result(code: -1, output: "", error: "Exception: unreachable")
+        let (status, headers, data) = PluginSchemeHandler.response(trapped, json: true, request: "POST /post")
+        let error = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["error"] as? String ?? ""
+        outcome.passed = status == 500 && headers["Content-Type"] == "application/json"
+            && error.contains("POST /post") && error.contains("unreachable")
+        outcome.detail = "\(status): \(error.isEmpty ? String(decoding: data.prefix(100), as: UTF8.self) : error)"
+        return outcome
+    }
     /// The Console's way of reading a post (forum b8f7b45dab, its 500): the
     /// text by Fossil's content() through the app reader, then rendered by
     /// `fossil test-markdown-render --safe -` with the text as input.

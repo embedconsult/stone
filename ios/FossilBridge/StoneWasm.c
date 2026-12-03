@@ -177,10 +177,23 @@ done:
     if (loaded) wasm_runtime_unload(loaded);
     free(bytes);
     if (out_fd >= 0) *out_text = stone_wasm_slurp(out_fd);
+    /* What the module wrote to stderr comes first, then the trap or load
+     * error: a module often says why just before it traps (ocx-console
+     * forum 8cde6f1077: only "Exception: unreachable" reached the page). */
+    char *said = err_fd >= 0 ? stone_wasm_slurp(err_fd) : NULL;
     if (error[0]) {
-        *err_text = stone_wasm_copy(error);
-    } else if (err_fd >= 0) {
-        *err_text = stone_wasm_slurp(err_fd);
+        size_t n = said ? strlen(said) : 0;
+        while (n > 0 && (said[n - 1] == '\n' || said[n - 1] == '\r' || said[n - 1] == ' ')) said[--n] = '\0';
+        char *both = n ? (char *)malloc(n + strlen(error) + 3) : NULL;
+        if (both) {
+            snprintf(both, n + strlen(error) + 3, "%s\n%s", said, error);
+            *err_text = both;
+        } else {
+            *err_text = stone_wasm_copy(error);
+        }
+        free(said);
+    } else {
+        *err_text = said;
     }
     if (!*out_text) *out_text = stone_wasm_copy("");
     if (!*err_text) *err_text = stone_wasm_copy("");
