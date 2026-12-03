@@ -140,6 +140,14 @@ final class PluginSchemeHandler: NSObject, WKURLSchemeHandler, ObservableObject 
                                               body: body, contentType: type)
             guard !stopped.contains(id) else { return }
             let (status, headers, page) = Self.response(result)
+            if status >= 500 {
+                // The page may show only the status; the Hang Log keeps why.
+                let text = result.code != 0 || result.output.isEmpty
+                    ? (result.error.isEmpty ? "exit \(result.code)" : result.error)
+                    : String(decoding: page.prefix(300), as: UTF8.self)
+                let why = text.prefix(300).split(separator: "\n").prefix(3).joined(separator: " ")
+                HangLog.appFault("page \(url.path) \(status)", "An app's page \(url.path) answered \(status): \(why)")
+            }
             let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
             task.didReceive(response)
             task.didReceive(page)

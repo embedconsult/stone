@@ -190,7 +190,15 @@ enum PluginHost {
         let fields = (try? JSONSerialization.jsonObject(with: Data(String(cString: request).utf8))) as? [String: Any] ?? [:]
         let reply: [String: Any]
         switch call {
-        case "fossil": reply = fossil(fields, host)
+        case "fossil":
+            reply = fossil(fields, host)
+            // A failed import is often why an app's page fails: keep its cause.
+            if let status = reply["status"] as? Int, status != 0 {
+                let command = (fields["args"] as? [Any])?.first as? String ?? "?"
+                let why = (reply["error"] as? String ?? "").split(separator: "\n").first.map(String.init) ?? ""
+                HangLog.appFault("fossil \(command) \(why.prefix(80))",
+                                 "An app's fossil \(command) failed in \(fields["repository"] as? String ?? "its repository"): \(why.prefix(300))")
+            }
         case "query": reply = query(fields, host)
         case "projects": reply = projects(host)
         case "fetch": reply = fetch(fields)
@@ -214,11 +222,16 @@ enum PluginHost {
         }
         return ["names": all.map(\.name), "projects": entries]
     }
-    private static func fossil(_ fields: [String: Any], _ host: Context) -> [String: Any] {
+    static func fossil(_ fields: [String: Any], _ host: Context) -> [String: Any] {
         guard let place = host.place(fields["repository"] as? String) else {
             return ["status": 1, "output": "", "error": "This phone doesn't carry that repository."]
         }
         var args = (fields["args"] as? [Any])?.compactMap { $0 as? String } ?? []
+        // --args reads more arguments from a file, which could name Fossil's
+        // own sql command past the check below; it would crash Stone.
+        if args.contains(where: { $0 == "--args" || $0.hasPrefix("--args=") }) {
+            return ["status": 1, "output": "", "error": "Stone doesn't take --args from an app."]
+        }
         // Fossil runs `sqlite3` for any unique prefix of it, "sql" included.
         if let first = args.first, first.count >= 2, "sqlite3".hasPrefix(first) {
             return sql(args, input: fields["input"] as? String ?? "", path: place.path)
@@ -232,8 +245,21 @@ enum PluginHost {
             }
         }
         defer { if let file { try? FileManager.default.removeItem(at: file) } }
+        // Fossil runs in process with no stdin, so input reaches it as a
+        // file in place of "-", Fossil's name for stdin (the Console renders
+        // each post with `test-markdown-render --safe -`; forum b8f7b45dab).
+        var inputFile: URL?
+        defer { if let inputFile { try? FileManager.default.removeItem(at: inputFile) } }
         if let input = fields["input"] as? String, !input.isEmpty {
-            return ["status": 1, "output": "", "error": "Stone takes input only for fossil sql."]
+            guard args.contains("-") else {
+                return ["status": 1, "output": "", "error": "Stone passes input only to sql, or as the file named \"-\"."]
+            }
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("plugin-input-\(UUID().uuidString)")
+            guard (try? Data(input.utf8).write(to: url)) != nil else {
+                return ["status": 1, "output": "", "error": "Stone couldn't hold the input in a file."]
+            }
+            inputFile = url
+            args = args.map { $0 == "-" ? url.path : $0 }
         }
         if let problem = ensureUser(place) {
             return ["status": 1, "output": "", "error": problem]
