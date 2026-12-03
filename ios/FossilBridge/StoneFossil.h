@@ -1,6 +1,8 @@
 #ifndef STONE_FOSSIL_H
 #define STONE_FOSSIL_H
 
+#include <stddef.h>
+
 /*
  * StoneFossil — the one and only bridge between the Swift app and the
  * vendored Fossil C core.
@@ -136,6 +138,13 @@ int stone_fossil_query(const char *repo_path, const char *sql, char **out_text);
  */
 int stone_fossil_query_shell(const char *repo_path, const char *sql, const char *mode,
                              char **out_text);
+
+/*
+ * SHA3-256 of `n` bytes as lowercase hex (64 digits and a NUL in `out`),
+ * outside the Fossil lock: an app's forum_post names its post's full hash
+ * while a sync may hold the lock (ocx_host_v1).
+ */
+void stone_sha3_256_hex(const unsigned char *data, size_t n, char out[65]);
 
 /*
  * Answer one console card: the JSON of a card/NAME wiki page, read across

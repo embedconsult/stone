@@ -16,6 +16,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <stdint.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -1566,4 +1567,63 @@ done:
     sqlite3_free(sentence);
     sqlite3_close(w);
     return rc;
+}
+
+/* SHA3-256 of a buffer, as lowercase hex in out (65 bytes): Fossil's
+ * artifact hash, computed without Fossil's command lock, so an app's
+ * forum_post can name its post's full hash while a sync runs (ocx_host_v1).
+ * Keccak-f[1600] after the FIPS 202 reference, rate 136 bytes, padding
+ * 0x06 ... 0x80. */
+static void stone_keccakf(uint64_t s[25]) {
+    static const uint64_t rc[24] = {
+        0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808aULL, 0x8000000080008000ULL,
+        0x000000000000808bULL, 0x0000000080000001ULL, 0x8000000080008081ULL, 0x8000000000008009ULL,
+        0x000000000000008aULL, 0x0000000000000088ULL, 0x0000000080008009ULL, 0x000000008000000aULL,
+        0x000000008000808bULL, 0x800000000000008bULL, 0x8000000000008089ULL, 0x8000000000008003ULL,
+        0x8000000000008002ULL, 0x8000000000000080ULL, 0x000000000000800aULL, 0x800000008000000aULL,
+        0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL};
+    static const int rotc[24] = {1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44};
+    static const int piln[24] = {10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1};
+    for (int round = 0; round < 24; round++) {
+        uint64_t bc[5], t;
+        for (int i = 0; i < 5; i++) bc[i] = s[i] ^ s[i + 5] ^ s[i + 10] ^ s[i + 15] ^ s[i + 20];
+        for (int i = 0; i < 5; i++) {
+            t = bc[(i + 4) % 5] ^ ((bc[(i + 1) % 5] << 1) | (bc[(i + 1) % 5] >> 63));
+            for (int j = 0; j < 25; j += 5) s[j + i] ^= t;
+        }
+        t = s[1];
+        for (int i = 0; i < 24; i++) {
+            int j = piln[i];
+            uint64_t b = s[j];
+            s[j] = (t << rotc[i]) | (t >> (64 - rotc[i]));
+            t = b;
+        }
+        for (int j = 0; j < 25; j += 5) {
+            for (int i = 0; i < 5; i++) bc[i] = s[j + i];
+            for (int i = 0; i < 5; i++) s[j + i] ^= (~bc[(i + 1) % 5]) & bc[(i + 2) % 5];
+        }
+        s[0] ^= rc[round];
+    }
+}
+
+void stone_sha3_256_hex(const unsigned char *data, size_t n, char out[65]) {
+    uint64_t s[25];
+    const size_t rate = 136;
+    size_t at = 0;
+    memset(s, 0, sizeof s);
+    /* Lanes are little-endian: absorb byte by byte into a little-endian view. */
+    for (size_t i = 0; i < n; i++) {
+        s[at / 8] ^= (uint64_t)data[i] << (8 * (at % 8));
+        if (++at == rate) { stone_keccakf(s); at = 0; }
+    }
+    s[at / 8] ^= (uint64_t)0x06 << (8 * (at % 8));
+    s[(rate - 1) / 8] ^= (uint64_t)0x80 << (8 * ((rate - 1) % 8));
+    stone_keccakf(s);
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        unsigned char b = (unsigned char)(s[i / 8] >> (8 * (i % 8)));
+        out[2 * i] = hex[b >> 4];
+        out[2 * i + 1] = hex[b & 15];
+    }
+    out[64] = '\0';
 }

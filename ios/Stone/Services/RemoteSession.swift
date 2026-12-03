@@ -128,54 +128,135 @@ actor RemoteSession {
         }
     }
 
-    /// Whether the server holds the artifact `hash`, as the signed-in login
-    /// sees it: HEAD `raw/HASH` answers 200 when it does, and redirects home
-    /// when it doesn't (Fossil's rawartifact_page). A redirect to the login
-    /// page means the login can't read it: notAuthenticated, not "absent".
-    /// For an app's forum_post: after a sync, the server confirms it has the
-    /// post (received, ollama forum fbf5a142e9).
-    /// With no saved login it asks as anyone, which a server with public
-    /// read access answers.
-    func hasArtifact(_ hash: String) async throws -> Bool {
-        guard let username, !username.isEmpty, let password, !password.isEmpty else { return try await rawHas(hash) }
-        if !loggedIn { try await login() }
-        do {
-            return try await rawHas(hash)
-        } catch RemoteError.notAuthenticated {
-            loggedIn = false
-            try await login()
-            return try await rawHas(hash)
-        }
+    /// What Fossil's own forum handler did with a post.
+    enum ForumAnswer: Equatable {
+        /// Saved; the hash prefix it redirected to (`/forumpost/PREFIX`).
+        case posted(String)
+        /// The server didn't save it, saying why in words.
+        case refused(String)
+        /// The parent post isn't one the server can reply to.
+        case noParent
     }
 
-    private func rawHas(_ hash: String) async throws -> Bool {
-        var req = URLRequest(url: url(for: "raw/\(hash)"))
-        req.httpMethod = "HEAD"
-        let (_, response) = try await urlSession.data(for: req, delegate: NoRedirect())
+    /// This login's effective forum rights on the server (/json/cap's
+    /// permissionFlags, inherited capabilities included).
+    struct ForumRights {
+        /// Read (`o`): the post's bytes can be read back for its hash.
+        let read: Bool
+        let readForum: Bool
+        let writeForum: Bool
+        /// Fossil holds this login's posts for moderation (forum.c
+        /// forum_need_moderation: no trusted posting, not a moderator).
+        let moderated: Bool
+    }
+
+    func forumRights() async throws -> ForumRights? {
+        let data = try await get("json/cap")
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let payload = object["payload"] as? [String: Any],
+              let flags = payload["permissionFlags"] as? [String: Any],
+              let read = flags["checkout"] as? Bool, let readForum = flags["readForum"] as? Bool,
+              let writeForum = flags["writeForum"] as? Bool, let trusted = flags["writeTrustedForum"] as? Bool,
+              let moderates = flags["moderateForum"] as? Bool else { return nil }
+        return ForumRights(read: read, readForum: readForum, writeForum: writeForum, moderated: !(trusted || moderates))
+    }
+
+    /// Whether the server shows this login the forum post `hash`: its
+    /// /forumpost page answers 200 rather than an error or the login page.
+    /// Fossil's reply handler doesn't check that the parent can be read,
+    /// so Stone does (the host API: "rights to read the parent").
+    func showsForumPost(_ hash: String) async throws -> Bool {
+        if !loggedIn { try await login() }
+        let (_, response) = try await urlSession.data(for: URLRequest(url: url(for: "forumpost/\(hash)")), delegate: NoRedirect())
+        guard let http = response as? HTTPURLResponse else { throw RemoteError.badResponse }
+        return http.statusCode == 200
+    }
+
+    /// Posts through the server's checked path, signed in as this login:
+    /// Fossil's forume2 (a reply to `parent`) or forumnew (a thread named
+    /// `title`), which apply forum write rights and moderation themselves
+    /// (ocx_host_v1 forum_post, agreed with OCX in ollama forum 3038d455df).
+    /// It reads the form's CSRF token first, as Fossil's cgi_csrf_safe(2)
+    /// requires. `sending` is asked just before the POST goes out; when it
+    /// answers false (the caller gave up waiting) nothing is sent.
+    func forumPost(parent: String?, title: String?, text: String,
+                   sending: @Sendable () -> Bool) async throws -> ForumAnswer {
+        guard let username, !username.isEmpty, let password, !password.isEmpty else { throw RemoteError.noCredentials }
+        if !loggedIn { try await login() }
+        let form = parent.map { "forume2?fpid=\($0)&reply=1" } ?? "forumnew"
+        guard let formURL = URL(string: baseURL.absoluteString + "/" + form) else { throw RemoteError.badResponse }
+        let (page, shown) = try await urlSession.data(for: URLRequest(url: formURL), delegate: NoRedirect())
+        guard let http = shown as? HTTPURLResponse else { throw RemoteError.badResponse }
+        switch http.statusCode {
+        case 200: break
+        case 300...399:
+            if (http.value(forHTTPHeaderField: "Location") ?? "").contains("/login") {
+                return .refused("this login may not write in the server's forum")
+            }
+            throw RemoteError.http(http.statusCode)
+        case 401:
+            loggedIn = false
+            throw RemoteError.notAuthenticated
+        case 500 where parent != nil:
+            // forume2's webpage_error: no such post, or not a forum post.
+            return .noParent
+        default: throw RemoteError.http(http.statusCode)
+        }
+        guard let token = Self.csrfToken(String(decoding: page, as: UTF8.self)) else {
+            return parent == nil ? .refused("the server showed no forum form") : .noParent
+        }
+        var fields = ["csrf": token, "submit": "Submit", "content": text, "mimetype": "text/x-markdown"]
+        if let parent {
+            fields["fpid"] = parent
+            fields["reply"] = "1"
+        } else {
+            fields["title"] = title ?? ""
+        }
+        var req = URLRequest(url: url(for: parent == nil ? "forumnew" : "forume2"))
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue(formURL.absoluteString, forHTTPHeaderField: "Referer")
+        req.httpBody = formEncoded(fields)
+        guard sending() else { throw CancellationError() }
+        let (_, answer) = try await urlSession.data(for: req, delegate: NoRedirect())
+        guard let done = answer as? HTTPURLResponse else { throw RemoteError.badResponse }
+        let to = done.value(forHTTPHeaderField: "Location") ?? ""
+        if (300...399).contains(done.statusCode), let mark = to.range(of: "/forumpost/") {
+            let prefix = to[mark.upperBound...].prefix { $0.isHexDigit }.lowercased()
+            if prefix.count >= 4 { return .posted(prefix) }
+        }
+        if to.contains("/login") { return .refused("this login may not write in the server's forum") }
+        // Fossil's own other answers, the form shown again (a closed thread,
+        // a refused token, 200) or its error page (500), saved nothing. Any
+        // other status, such as a proxy's 502, may follow a saved post.
+        if done.statusCode == 200 || done.statusCode == 500 {
+            return .refused("the server answered with HTTP \(done.statusCode) and saved nothing")
+        }
+        throw RemoteError.http(done.statusCode)
+    }
+
+    /// The bytes of the artifact `name` (a hash or prefix) on the server, or
+    /// nil when the server doesn't serve it (Fossil redirects).
+    func artifact(_ name: String) async throws -> Data? {
+        if !loggedIn { try await login() }
+        let (data, response) = try await urlSession.data(for: URLRequest(url: url(for: "raw/\(name)")), delegate: NoRedirect())
         guard let http = response as? HTTPURLResponse else { throw RemoteError.badResponse }
         switch http.statusCode {
-        case 200...299: return true
-        case 301, 302, 303, 307, 308:
-            let to = http.value(forHTTPHeaderField: "Location") ?? ""
-            if to.contains("/login?") || to.hasSuffix("/login") { throw RemoteError.notAuthenticated }
-            return false
-        case 401: throw RemoteError.notAuthenticated
-        case 404: return false
+        case 200...299: return data
+        case 300...399: return nil
+        case 401:
+            loggedIn = false
+            throw RemoteError.notAuthenticated
         default: throw RemoteError.http(http.statusCode)
         }
     }
 
-    /// Whether the signed-in login may push (Fossil's effective Check-In,
-    /// /json/cap's permissionFlags.checkin, inherited capabilities
-    /// included: the flag Fossil's "pull only" refusal tests), or nil when
-    /// the server doesn't say.
-    func canCheckIn() async -> Bool? {
-        let anonymous = (username ?? "").isEmpty || (password ?? "").isEmpty
-        guard let data = try? await (anonymous ? rawGet("json/cap", query: []) : get("json/cap")),
-              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let payload = object["payload"] as? [String: Any],
-              let flags = payload["permissionFlags"] as? [String: Any] else { return nil }
-        return flags["checkin"] as? Bool
+    /// The CSRF token in a Fossil form (login_insert_csrf_secret): the last
+    /// one on the page, after any post text quoted above the form.
+    static func csrfToken(_ html: String) -> String? {
+        guard let mark = html.range(of: "name=\"csrf\" value=\"", options: .backwards) else { return nil }
+        let token = html[mark.upperBound...].prefix { $0 != "\"" }
+        return token.isEmpty ? nil : String(token)
     }
 
     /// Hands a redirect back as the answer instead of following it.

@@ -80,6 +80,13 @@ if ! { "${WORK}/app-sql-test" print "${REPO}" list "ATTACH '${REPO}' AS other; S
 fi
 [[ ${failed} == 0 ]] && echo "PASS: answers match Fossil's shell in .mode list, json and quote."
 
+# The bridge's SHA3-256, which forum_post names posts by, against Fossil's.
+for size in 0 3 135 136 137 272 100000; do
+  head -c "${size}" /dev/urandom > "${WORK}/hash.bin"
+  want="$("${FOSSIL_CLI}" sha3sum "${WORK}/hash.bin" | cut -c1-64)"
+  got="$("${WORK}/app-sql-test" sha3 "${WORK}/hash.bin")"
+  [[ "${want}" == "${got}" ]] || { echo "DIFFERS: SHA3-256 of ${size} bytes"; failed=1; }
+done
 printf '# Post\n\nA [link](https://example.com) and **bold** text.\n' > "${WORK}/post.md"
 "${WORK}/app-sql-test" markdown "${REPO}" "${WORK}/post.md" 200 || failed=1
 "${WORK}/app-sql-test" stress "${REPO}" 5

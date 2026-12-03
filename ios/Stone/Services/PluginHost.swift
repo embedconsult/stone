@@ -34,6 +34,11 @@ enum PluginHost {
         let code: String
         /// Its server's web address, without credentials; empty with no server.
         var url: String = ""
+        /// The remote as saved (its login, no password), and the repository's
+        /// id for its password: for forum_post on the server. Never given to
+        /// an app.
+        var remote: String = ""
+        var repoID: UUID?
     }
 
     /// What a run's imports may reach: the app's project's repository, if
@@ -134,7 +139,8 @@ enum PluginHost {
         let path = store.fileURL(for: repo).path
         return Place(name: label(remoteURL: repo.remoteURL, fileName: repo.fileName),
                      path: path, login: ConversationStore.login(for: repo), code: projectCode(path),
-                     url: RemoteSiteView.siteURL(repo)?.absoluteString ?? "")
+                     url: RemoteSiteView.siteURL(repo)?.absoluteString ?? "",
+                     remote: repo.remoteURL ?? "", repoID: repo.id)
     }
 
     /// The app's repository is the one place whose project code is exactly
@@ -444,18 +450,17 @@ enum PluginHost {
 /// (ocx-console forum 8cde6f1077; `received` agreed with OCX in ollama
 /// forum fbf5a142e9).
 ///
-/// forum_post records the post in the phone's clone, as Stone's own
-/// replies are recorded, and answers at once with received false: the post
-/// is durably local, and Stone then syncs that repository in the background
-/// (HostV1.wrote), where the sync's own checks show any refusal. It never
-/// pushes inside the call: a push there held every app and Fossil command,
-/// and Fossil's push exits 0 even when the server refuses it, so its result
-/// can't confirm receipt. `moderated` is false: Fossil's server takes a
-/// pushed post only from a login with Check-In (`i`), and never holds a
-/// pushed post for moderation.
+/// forum_post posts through the server's own checked path, signed in as
+/// the repository's login (RemoteSession.forumPost: Fossil's forume2 or
+/// forumnew), which applies forum write rights, parent visibility and
+/// moderation; the hash is read back from the server, so received is true.
+/// With no server, no saved login or no connection it is unavailable, and
+/// nothing is written on the phone (agreed with OCX, ollama forum
+/// 3038d455df). Text holding an OCX message is refused, as ocx2 post
+/// refuses it. A sync then brings the post into the phone's copy.
 enum HostV1 {
-    /// Posted, with the repository's path as object, when an app's write
-    /// is recorded in that clone; PluginView syncs the repository.
+    /// Posted, with the repository's path as object, when an app's post
+    /// is on the server; PluginView syncs the repository to bring it down.
     static let wrote = Notification.Name("StoneHostV1Wrote")
 
     static func error(_ code: String, _ message: String) -> [String: Any] {
@@ -523,89 +528,425 @@ enum HostV1 {
         }
     }
 
-    static func forumPost(_ text: String, to: Any?, title: Any?, _ place: PluginHost.Place,
+    /// Text as Fossil's forum handler takes it (cgi_parameter_trimmed):
+    /// leading and trailing whitespace dropped and CR LF made LF, so the OCX
+    /// check reads exactly what the server will save.
+    static func asFossilTakesIt(_ text: String) -> String {
+        var bytes = Array(text.utf8)
+        let isSpace: (UInt8) -> Bool = { [0x20, 0x09, 0x0A, 0x0B, 0x0C, 0x0D].contains($0) }
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count)
+        var i = 0
+        while i < bytes.count, isSpace(bytes[i]) { i += 1 }
+        while i < bytes.count {
+            if bytes[i] == 0x0D, i + 1 < bytes.count, bytes[i + 1] == 0x0A { i += 1; continue }
+            out.append(bytes[i])
+            i += 1
+        }
+        while let last = out.last, isSpace(last) { out.removeLast() }
+        bytes = out
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    static func forumPost(_ given: String, to: Any?, title: Any?, _ place: PluginHost.Place,
                           _ host: PluginHost.Context) -> [String: Any] {
         guard host.writable else { return error("denied", "a post is written only for a POST from the app's own page") }
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return error("invalid", "the post is empty") }
-        let artifact: String
+        // Fossil stops reading a form field at a NUL, so it would save less than was checked.
+        guard !given.utf8.contains(0) else { return error("invalid", "the post holds a NUL character") }
+        let text = asFossilTakesIt(given)
+        guard !text.isEmpty else { return error("invalid", "the post is empty") }
+        guard !OCXMessages.holdsMessage(text) else {
+            return error("invalid", "forum_post writes no OCX message: that is OCX's own to write")
+        }
+        let target: (parent: String?, heading: String?)
         switch (to, title) {
-        case let (parent as String, nil):
-            guard isHash(parent) else { return error("invalid", "to must be a full lowercase hash") }
-            let rows = FossilQuery.rows(place.path, """
-                SELECT r.uuid FROM forumpost f JOIN blob b ON b.rid=f.fpid JOIN blob r ON r.rid=f.froot
-                WHERE b.uuid=\(FossilQuery.quote(parent))
-                """)
-            guard let root = rows.first?.first, isHash(root) else { return error("not_found", "no forum post \(parent) here") }
-            artifact = ConversationArtifact.forumReply(thread: root, inReplyTo: parent, user: place.login, body: text)
-        case let (nil, heading as String):
-            guard isTitle(heading) else { return error("invalid", "title must be one line of printable text, up to 1000 bytes") }
-            artifact = ConversationArtifact.forumThread(title: heading, user: place.login, body: text)
+        case let (hash as String, nil):
+            guard isHash(hash) else { return error("invalid", "to must be a full lowercase hash") }
+            target = (hash, nil)
+        case let (nil, line as String):
+            let heading = asFossilTakesIt(line)
+            guard !line.utf8.contains(0), isTitle(heading) else {
+                return error("invalid", "title must be one line of text, up to 1000 bytes")
+            }
+            target = (nil, heading)
         default:
             return error("invalid", "forum_post takes exactly one of to or title")
         }
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("v1-post-\(UUID().uuidString)", isDirectory: true)
-        guard (try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)) != nil else {
-            return error("failed", "Stone couldn't make a working folder")
+        guard !place.remote.isEmpty, let id = place.repoID,
+              let session = RemoteSession(remoteURL: place.remote, password: CredentialStore.password(for: id)) else {
+            return error("unavailable", "\(place.name) has no server to post to from this phone")
         }
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let file = dir.appendingPathComponent("post.txt")
-        guard (try? Data(artifact.utf8).write(to: file)) != nil else { return error("failed", "Stone couldn't hold the post in a file") }
-        // The hash it will have, by either of Fossil's hash policies.
-        let engine = FossilEngine.shared
-        let names = [engine.runNow(["sha3sum", file.path]), engine.runNow(["sha1sum", file.path])]
-            .compactMap { $0.succeeded ? $0.output.split(separator: " ").first.map(String.init) : nil }
-            .filter(isHash)
-        let bundle = dir.appendingPathComponent("post.bundle")
-        let append = engine.runNow(["bundle", "append", bundle.path, file.path, "-R", place.path])
-        guard append.succeeded else { return error("failed", "Stone couldn't record the post") }
-        _ = engine.runNow(["bundle", "import", bundle.path, "-R", place.path, "--publish", "--force"])
-        let found = names.isEmpty ? [] : FossilQuery.rows(place.path,
-            "SELECT b.uuid FROM forumpost f JOIN blob b ON b.rid=f.fpid WHERE b.uuid IN (\(names.map(FossilQuery.quote).joined(separator: ",")))")
-        guard let hash = found.first?.first else {
-            // The import may have committed even if it reported a failure.
-            return error("unknown_outcome", "Stone can't tell whether the post was recorded; read the thread before trying again")
+        // The server's own forum handler checks rights and moderation, so
+        // Stone posts there and waits at most ten seconds for it.
+        final class Outcome: @unchecked Sendable {
+            let lock = NSLock()
+            var sent = false
+            var gaveUp = false
+            var reply: [String: Any]?
+            /// Whether the POST may go out: never once the caller gave up.
+            func send() -> Bool { lock.lock(); defer { lock.unlock() }; if gaveUp { return false }; sent = true; return true }
+            /// Gives up; whether the POST had already gone out.
+            func giveUp() -> Bool { lock.lock(); defer { lock.unlock() }; gaveUp = true; return sent }
+            func set(_ r: [String: Any]) { lock.lock(); reply = r; lock.unlock() }
+            var wasSent: Bool { lock.lock(); defer { lock.unlock() }; return sent }
+            var answer: [String: Any]? { lock.lock(); defer { lock.unlock() }; return reply }
         }
+        let outcome = Outcome()
+        let finished = DispatchSemaphore(value: 0)
         let path = place.path
-        AppPosts.add(hash, URL(fileURLWithPath: path).lastPathComponent)
-        DispatchQueue.main.async { NotificationCenter.default.post(name: wrote, object: path) }
-        return ["hash": hash, "moderated": false, "received": false]
+        let name = place.name
+        let task = Task {
+            defer { finished.signal() }
+            do {
+                guard let rights = try await session.forumRights() else {
+                    outcome.set(HostV1.error("unavailable", "\(name)'s server doesn't say what this login may do"))
+                    return
+                }
+                guard rights.writeForum else {
+                    outcome.set(HostV1.error("denied", "this login may not write in \(name)'s forum")); return
+                }
+                guard rights.read else {
+                    // raw/HASH needs Read (o); without it the hash can't be named.
+                    outcome.set(HostV1.error("denied", "this login lacks Read (o) on \(name), which Stone needs to name the post's hash")); return
+                }
+                if let parent = target.parent {
+                    guard rights.readForum, try await session.showsForumPost(parent) else {
+                        outcome.set(HostV1.error("not_found", "this login can't see that post on \(name)'s server")); return
+                    }
+                }
+                let answer = try await session.forumPost(parent: target.parent, title: target.heading, text: text,
+                                                         sending: { outcome.send() })
+                switch answer {
+                case .refused(let why): outcome.set(HostV1.error("denied", "the server didn't save the post: \(why)"))
+                case .noParent: outcome.set(HostV1.error("not_found", "the server has no forum post to reply to there"))
+                case .posted(let prefix):
+                    guard let bytes = try await session.artifact(prefix), let hash = fullHash(bytes, prefix: prefix) else {
+                        outcome.set(HostV1.error("unknown_outcome", "the server took the post but Stone couldn't read its hash back; read the thread before trying again"))
+                        return
+                    }
+                    outcome.set(["hash": hash, "moderated": rights.moderated, "received": true])
+                }
+            } catch RemoteSession.RemoteError.notAuthenticated {
+                outcome.set(outcome.wasSent
+                    ? HostV1.error("unknown_outcome", "the server stopped accepting this login after the post was sent; read the thread before trying again")
+                    : HostV1.error("denied", "\(name)'s server refused this login"))
+            } catch {
+                outcome.set(outcome.wasSent
+                    ? HostV1.error("unknown_outcome", "the post was sent but no answer came (\(error.localizedDescription)); read the thread before trying again")
+                    : HostV1.error("unavailable", "Stone couldn't reach \(name)'s server: \(error.localizedDescription)"))
+            }
+        }
+        if finished.wait(timeout: .now() + 10) == .timedOut {
+            let sent = outcome.giveUp()
+            task.cancel()
+            return sent
+                ? error("unknown_outcome", "the server didn't answer within 10 s after the post was sent; read the thread before trying again")
+                : error("limit", "the server didn't answer within 10 s; nothing was sent")
+        }
+        let reply = outcome.answer ?? error("failed", "Stone lost the server's answer")
+        if reply["hash"] != nil {
+            // The post is on the server; a sync brings it into the phone's copy.
+            DispatchQueue.main.async { NotificationCenter.default.post(name: wrote, object: path) }
+        }
+        return reply
+    }
+
+    /// The full hash of artifact bytes the server served for `prefix`, by
+    /// either of Fossil's hash policies, or nil if neither starts with it.
+    /// Computed here, outside the Fossil lock a sync may hold.
+    static func fullHash(_ bytes: Data, prefix: String) -> String? {
+        var sha3 = [CChar](repeating: 0, count: 65)
+        bytes.withUnsafeBytes { raw in
+            stone_sha3_256_hex(raw.bindMemory(to: UInt8.self).baseAddress, raw.count, &sha3)
+        }
+        let three = String(cString: sha3)
+        let one = Insecure.SHA1.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        return [three, one].first { $0.hasPrefix(prefix) }
     }
 }
 
-/// App posts recorded on this phone that the server hasn't yet confirmed,
-/// by repository file name (stable across app updates, unlike the
-/// container path), kept across launches; RepoStore.confirmAppPosts
-/// checks them after each sync of that repository.
-enum AppPosts {
-    private static let key = "StoneAppPostsPending"
-    private static let lock = NSLock()
-
-    static func clear(_ path: String) {
-        lock.lock(); defer { lock.unlock() }
-        var all = UserDefaults.standard.dictionary(forKey: key) ?? [:]
-        all.removeValue(forKey: path)
-        UserDefaults.standard.set(all, forKey: key)
+/// OCX protocol 2's message finder, ported from OCX's Messages.find
+/// (ollama src/ocx/messages.cr, its cases in spec/ocx/messages_spec.cr),
+/// so forum_post refuses text holding an OCX message as ocx2 post does
+/// (agreed with OCX, ollama forum 3038d455df). A message is the first
+/// fenced block, paired as CommonMark pairs fences, opened by ```json or a
+/// bare ``` fence, whose JSON repeats no key at any depth and is an object
+/// with "ocx" the whole number 2 and exactly one key besides ocx, to and
+/// re, whose value is an object. It works on UTF-8 bytes, as Crystal's
+/// strings and regexes do, never on Swift Characters (which join CR LF and
+/// combining marks).
+enum OCXMessages {
+    static func holdsMessage(_ text: String) -> Bool {
+        blocks(Array(text.utf8)).contains { isMessage($0) }
     }
 
-    static func pending(_ path: String) -> [String] {
-        lock.lock(); defer { lock.unlock() }
-        return (UserDefaults.standard.dictionary(forKey: key)?[path] as? [String]) ?? []
+    struct Block {
+        let opening: [UInt8]
+        let content: [UInt8]
     }
 
-    static func add(_ hash: String, _ path: String) {
-        lock.lock(); defer { lock.unlock() }
-        var all = UserDefaults.standard.dictionary(forKey: key) ?? [:]
-        var list = (all[path] as? [String]) ?? []
-        if !list.contains(hash) { list.append(hash) }
-        all[path] = list
-        UserDefaults.standard.set(all, forKey: key)
+    static let backtick = UInt8(ascii: "`"), tilde = UInt8(ascii: "~"), space = UInt8(ascii: " ")
+
+    /// Lines as Crystal's each_line(chomp: true) gives them: split at LF,
+    /// a CR before it dropped; a last line with no LF kept whole.
+    static func lines(_ b: [UInt8]) -> [ArraySlice<UInt8>] {
+        var out: [ArraySlice<UInt8>] = []
+        var start = 0
+        for i in b.indices where b[i] == 0x0A {
+            let end = i > start && b[i - 1] == 0x0D ? i - 1 : i
+            out.append(b[start..<end])
+            start = i + 1
+        }
+        if start < b.count { out.append(b[start...]) }
+        return out
     }
 
-    static func remove(_ hash: String, _ path: String) {
-        lock.lock(); defer { lock.unlock() }
-        var all = UserDefaults.standard.dictionary(forKey: key) ?? [:]
-        let list = ((all[path] as? [String]) ?? []).filter { $0 != hash }
-        if list.isEmpty { all.removeValue(forKey: path) } else { all[path] = list }
-        UserDefaults.standard.set(all, forKey: key)
+    /// A line's fence and the bytes after it: up to three spaces, then
+    /// three or more backticks or tildes (Messages::OPENING and CLOSING).
+    static func fence(_ line: ArraySlice<UInt8>) -> (fence: ArraySlice<UInt8>, rest: ArraySlice<UInt8>)? {
+        var i = line.startIndex
+        while i < line.endIndex, line[i] == space, i - line.startIndex < 4 { i += 1 }
+        guard i - line.startIndex <= 3, i < line.endIndex else { return nil }
+        let mark = line[i]
+        guard mark == backtick || mark == tilde else { return nil }
+        var j = i
+        while j < line.endIndex, line[j] == mark { j += 1 }
+        guard j - i >= 3 else { return nil }
+        return (line[i..<j], line[j...])
+    }
+
+    /// Crystal's String#strip: Unicode White_Space at both ends.
+    static func strip(_ bytes: ArraySlice<UInt8>) -> [UInt8] {
+        let scalars = Array(String(decoding: bytes, as: UTF8.self).unicodeScalars)
+        guard let first = scalars.firstIndex(where: { !$0.properties.isWhitespace }),
+              let last = scalars.lastIndex(where: { !$0.properties.isWhitespace }) else { return [] }
+        var kept = String.UnicodeScalarView()
+        kept.append(contentsOf: scalars[first...last])
+        return Array(String(kept).utf8)
+    }
+
+    static func blocks(_ text: [UInt8]) -> [Block] {
+        var found: [Block] = []
+        var open: ArraySlice<UInt8>?
+        var opening: [UInt8] = []
+        var held: [ArraySlice<UInt8>] = []
+        func content() -> [UInt8] { Array(held.joined(separator: [0x0A])) }
+        for line in lines(text) {
+            if let current = open {
+                if let close = fence(line), close.rest.allSatisfy({ $0 == space || $0 == 0x09 }),
+                   close.fence.first == current.first, close.fence.count >= current.count {
+                    found.append(Block(opening: opening, content: content()))
+                    open = nil
+                } else {
+                    held.append(line)
+                }
+            } else if let start = fence(line), !(start.fence.first == backtick && start.rest.contains(backtick)) {
+                open = start.fence
+                opening = Array(start.fence) + strip(start.rest)
+                held = []
+            }
+        }
+        if open != nil { found.append(Block(opening: opening, content: content())) }
+        return found
+    }
+
+    static func isMessage(_ block: Block) -> Bool {
+        guard block.opening == Array("```json".utf8) || block.opening == Array("```".utf8) else { return false }
+        guard case .object(let fields)? = JSONScan.value(block.content) else { return false }
+        var version: Int64?
+        var kinds: [JSONScan.Value] = []
+        for (key, value) in fields {
+            switch key {
+            case Array("ocx".utf8): if case .int(let n) = value { version = n }
+            case Array("to".utf8), Array("re".utf8): break
+            default: kinds.append(value)
+            }
+        }
+        guard version == 2, kinds.count == 1, case .object = kinds[0] else { return false }
+        return true
+    }
+}
+
+/// One JSON value read as Crystal's JSON::PullParser reads it: RFC 8259,
+/// whitespace only space, tab, LF and CR, no lone surrogates, nesting at
+/// most 512, and any object that repeats a key (by its bytes) at any depth
+/// refused, as OCX's Messages.unrepeated? does. A whole number too big for
+/// Int64 reads as .int(nil): Crystal skips it, but can't read it as `ocx`.
+enum JSONScan {
+    indirect enum Value {
+        case object([([UInt8], Value)])
+        case array([Value])
+        case string([UInt8])
+        case int(Int64?)
+        case float
+        case bool
+        case null
+    }
+
+    struct Bad: Error {}
+
+    static let maxDepth = 512
+
+    static func value(_ bytes: [UInt8]) -> Value? {
+        var scan = Scanner(bytes: bytes)
+        do {
+            scan.space()
+            let v = try scan.value(depth: 0)
+            scan.space()
+            return scan.at == bytes.count ? v : nil
+        } catch {
+            return nil
+        }
+    }
+
+    struct Scanner {
+        let bytes: [UInt8]
+        var at = 0
+
+        mutating func space() {
+            while at < bytes.count, [0x20, 0x09, 0x0A, 0x0D].contains(bytes[at]) { at += 1 }
+        }
+
+        func peek() -> UInt8? { at < bytes.count ? bytes[at] : nil }
+
+        mutating func expect(_ word: String) throws {
+            let w = Array(word.utf8)
+            guard at + w.count <= bytes.count, Array(bytes[at..<at + w.count]) == w else { throw Bad() }
+            at += w.count
+        }
+
+        mutating func value(depth: Int) throws -> Value {
+            guard let c = peek() else { throw Bad() }
+            switch c {
+            case UInt8(ascii: "{"):
+                guard depth < maxDepth else { throw Bad() }
+                at += 1
+                var fields: [([UInt8], Value)] = []
+                var keys = Set<[UInt8]>()
+                space()
+                if peek() == UInt8(ascii: "}") { at += 1; return .object(fields) }
+                while true {
+                    space()
+                    guard peek() == UInt8(ascii: "\"") else { throw Bad() }
+                    let key = try string()
+                    guard keys.insert(key).inserted else { throw Bad() }
+                    space()
+                    try expect(":")
+                    space()
+                    fields.append((key, try value(depth: depth + 1)))
+                    space()
+                    if peek() == UInt8(ascii: ",") { at += 1; continue }
+                    try expect("}")
+                    return .object(fields)
+                }
+            case UInt8(ascii: "["):
+                guard depth < maxDepth else { throw Bad() }
+                at += 1
+                var items: [Value] = []
+                space()
+                if peek() == UInt8(ascii: "]") { at += 1; return .array(items) }
+                while true {
+                    space()
+                    items.append(try value(depth: depth + 1))
+                    space()
+                    if peek() == UInt8(ascii: ",") { at += 1; continue }
+                    try expect("]")
+                    return .array(items)
+                }
+            case UInt8(ascii: "\""): return .string(try string())
+            case UInt8(ascii: "t"): try expect("true"); return .bool
+            case UInt8(ascii: "f"): try expect("false"); return .bool
+            case UInt8(ascii: "n"): try expect("null"); return .null
+            default: return try number()
+            }
+        }
+
+        mutating func digits() -> Int {
+            let start = at
+            while let c = peek(), c >= 0x30, c <= 0x39 { at += 1 }
+            return at - start
+        }
+
+        mutating func number() throws -> Value {
+            let start = at
+            if peek() == UInt8(ascii: "-") { at += 1 }
+            guard let first = peek(), first >= 0x30, first <= 0x39 else { throw Bad() }
+            if first == 0x30 {
+                at += 1
+                if let next = peek(), next >= 0x30, next <= 0x39 { throw Bad() }
+            } else {
+                _ = digits()
+            }
+            var whole = true
+            if peek() == UInt8(ascii: ".") {
+                at += 1
+                guard digits() > 0 else { throw Bad() }
+                whole = false
+            }
+            if peek() == UInt8(ascii: "e") || peek() == UInt8(ascii: "E") {
+                at += 1
+                if peek() == UInt8(ascii: "+") || peek() == UInt8(ascii: "-") { at += 1 }
+                guard digits() > 0 else { throw Bad() }
+                whole = false
+            }
+            guard whole else { return .float }
+            return .int(Int64(String(decoding: bytes[start..<at], as: UTF8.self)))
+        }
+
+        mutating func hex4() throws -> UInt32 {
+            guard at + 4 <= bytes.count else { throw Bad() }
+            var n: UInt32 = 0
+            for c in bytes[at..<at + 4] {
+                switch c {
+                case 0x30...0x39: n = n * 16 + UInt32(c - 0x30)
+                case 0x41...0x46: n = n * 16 + UInt32(c - 0x41 + 10)
+                case 0x61...0x66: n = n * 16 + UInt32(c - 0x61 + 10)
+                default: throw Bad()
+                }
+            }
+            at += 4
+            return n
+        }
+
+        mutating func string() throws -> [UInt8] {
+            at += 1
+            var out: [UInt8] = []
+            while true {
+                guard let c = peek() else { throw Bad() }
+                at += 1
+                switch c {
+                case UInt8(ascii: "\""): return out
+                case UInt8(ascii: "\\"):
+                    guard let e = peek() else { throw Bad() }
+                    at += 1
+                    switch e {
+                    case UInt8(ascii: "\""), UInt8(ascii: "\\"), UInt8(ascii: "/"): out.append(e)
+                    case UInt8(ascii: "b"): out.append(0x08)
+                    case UInt8(ascii: "f"): out.append(0x0C)
+                    case UInt8(ascii: "n"): out.append(0x0A)
+                    case UInt8(ascii: "r"): out.append(0x0D)
+                    case UInt8(ascii: "t"): out.append(0x09)
+                    case UInt8(ascii: "u"):
+                        var code = try hex4()
+                        if (0xDC00...0xDFFF).contains(code) { throw Bad() }
+                        if (0xD800...0xDBFF).contains(code) {
+                            guard peek() == UInt8(ascii: "\\") else { throw Bad() }
+                            at += 1
+                            guard peek() == UInt8(ascii: "u") else { throw Bad() }
+                            at += 1
+                            let low = try hex4()
+                            guard (0xDC00...0xDFFF).contains(low) else { throw Bad() }
+                            code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                        }
+                        guard let scalar = Unicode.Scalar(code) else { throw Bad() }
+                        out.append(contentsOf: Array(String(Character(scalar)).utf8))
+                    default: throw Bad()
+                    }
+                default:
+                    guard c >= 0x20 else { throw Bad() }
+                    out.append(c)
+                }
+            }
+        }
     }
 }
