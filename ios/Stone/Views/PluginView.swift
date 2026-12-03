@@ -14,6 +14,7 @@ struct PluginView: View {
         Group {
             if let handler {
                 PluginWebView(handler: handler)
+                    .overlay { WaitingNotice(handler: handler, title: app.title) }
             } else if let problem {
                 ContentUnavailableView("The app didn't load", systemImage: "puzzlepiece",
                                        description: Text(problem))
@@ -89,8 +90,15 @@ private struct AppRow: View {
 }
 
 /// Answers the page's requests (scheme stone-plugin) by running the module.
-final class PluginSchemeHandler: NSObject, WKURLSchemeHandler {
+final class PluginSchemeHandler: NSObject, WKURLSchemeHandler, ObservableObject {
     static let scheme = "stone-plugin"
+
+    /// Runs of the module not yet answered (not counting /chat-poll waits,
+    /// which wait by design), so the page can say it's waiting instead of
+    /// staying blank (forum a77ce66d36).
+    @Published private(set) var running = 0
+    /// Whether any run has answered yet, i.e. the page has drawn something.
+    @Published private(set) var answered = false
     static let start = URL(string: "\(scheme)://plugin/")!
 
     private let module: [UInt8]
@@ -126,6 +134,8 @@ final class PluginSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
         Task { @MainActor in
+            running += 1
+            defer { running -= 1 }
             let result = await PluginHost.run(module, context, method: method, path: url.path, query: url.query ?? "",
                                               body: body, contentType: type)
             guard !stopped.contains(id) else { return }
@@ -134,6 +144,7 @@ final class PluginSchemeHandler: NSObject, WKURLSchemeHandler {
             task.didReceive(response)
             task.didReceive(page)
             task.didFinish()
+            answered = true
         }
     }
 
@@ -216,6 +227,49 @@ final class PluginSchemeHandler: NSObject, WKURLSchemeHandler {
         let data = Data(page.utf8)
         headers["Content-Length"] = String(data.count)
         return (status, headers, data)
+    }
+}
+
+/// Shown over an app's page while its first run hasn't answered for 2 s:
+/// what it waits on, instead of a blank page. Later runs (forms, fetches)
+/// show nothing, so a drawn page is never covered (forum a77ce66d36: the
+/// Console and Hello were black while a stuck sync held Fossil, which the
+/// Console's fossil() calls wait for, and Hello's run queued behind the
+/// Console's on PluginHost.queue).
+private struct WaitingNotice: View {
+    @ObservedObject var handler: PluginSchemeHandler
+    @EnvironmentObject private var store: RepoStore
+    let title: String
+    @State private var shown = false
+
+    var body: some View {
+        Group {
+            if shown && waiting {
+                VStack(spacing: 8) {
+                    ProgressView()
+                    Text("Waiting for \(title) to answer").font(.headline)
+                    Text(reason).font(.caption).multilineTextAlignment(.center)
+                }
+                .padding()
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                .padding()
+            }
+        }
+        .task(id: waiting) {
+            shown = false
+            guard waiting else { return }
+            try? await Task.sleep(for: .seconds(2))
+            shown = !Task.isCancelled
+        }
+    }
+
+    private var waiting: Bool { handler.running > 0 && !handler.answered }
+
+    private var reason: String {
+        let busy = store.repos.filter { store.syncingRepos.contains($0.id) }.map(\.name)
+        if busy.isEmpty { return "Its run hasn't finished, and nothing is syncing." }
+        return "Syncing " + busy.joined(separator: ", ")
+            + ". Apps that call Fossil wait for it, and other apps' pages wait behind them. A sync that gets no data ends after 60 s."
     }
 }
 
