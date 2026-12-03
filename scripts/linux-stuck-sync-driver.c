@@ -54,6 +54,7 @@ int main(int argc, char **argv) {
     /* Fossil exits 0 from a sync whose server never replied; its output
      * says "Round-trips: 0", which RepoStore reads as a failure. */
     int ok = took <= 10 && out && strstr(out, "Stone ended this sync:")
+             && (strstr(out, " for 3 s") || strstr(out, " for 4 s"))
              && strstr(out, "Round-trips: 0");
     free(out);
     printf(ok ? "PASS: a sync with no data ended and said why.\n"

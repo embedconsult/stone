@@ -305,6 +305,7 @@ struct VerifyView: View {
         session.auto.append(await longThreadKeepsUp())
         session.auto.append(await hangIsLogged())
         session.auto.append(await stalledSyncEnds())
+        session.auto.append(await appSqlAnswers())
         session.auto.append(contentsOf: await appsRun())
         session.auto.append(contentsOf: await syncsShowTruth())
 
@@ -385,6 +386,31 @@ struct VerifyView: View {
         outcome.passed = stopped && ended != nil
         outcome.detail = !stopped ? "no entry was written for the freeze"
             : ended.map { $0.components(separatedBy: ": ").last ?? "" } ?? "the entry has no end line"
+        return outcome
+    }
+
+    /// The crash of forum b8f7b45dab, made automatic: an app's `fossil sql`,
+    /// asked 20 times as the Console asks it, gives the repository's project
+    /// code every time. Fossil's own sql command, which answered it before,
+    /// aborted Stone at about the 11th run.
+    private func appSqlAnswers() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "An app's fossil sql answers 20 times in a row")
+        guard let repo = store.repos.first else {
+            outcome.passed = nil
+            outcome.detail = "no repositories on this phone"
+            return outcome
+        }
+        let path = store.fileURL(for: repo).path
+        let script = ".mode json\nSELECT value FROM config WHERE name='project-code';\n"
+        let replies = await Task.detached { () -> [String] in
+            (0..<20).map { _ in
+                PluginHost.sql(["sql", "--readonly"], input: script, path: path)["output"] as? String ?? ""
+            }
+        }.value
+        let code = PluginHost.projectCode(path)
+        let right = replies.filter { !code.isEmpty && $0.contains(code) }.count
+        outcome.passed = right == 20
+        outcome.detail = "\(right) of 20 gave \(repo.name)'s project code"
         return outcome
     }
 

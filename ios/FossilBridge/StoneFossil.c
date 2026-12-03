@@ -455,12 +455,12 @@ static void *stall_watch_main(void *arg) {
             setsockopt(t->fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
             shutdown(t->fd, SHUT_RDWR);
-            t->since = now;   /* once; Fossil closes it soon */
             if (!w->fired) {
                 snprintf(w->note, sizeof(w->note),
                          "Stone ended this sync: no data from %s for %ld s, after %llu bytes received and %llu sent.",
                          t->peer, (long)(now - t->since), t->rx, t->tx);
             }
+            t->since = now;   /* once; Fossil closes it soon */
             w->fired = 1;
         }
     }
@@ -930,6 +930,131 @@ int stone_fossil_query(const char *repo_path, const char *sql, char **out_text) 
     int rc = query_read(repo_path, sql, out_text);
     stoneLogMuted = 0;
     return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* An app's `fossil sql`, answered without Fossil's shell              */
+/* ------------------------------------------------------------------ */
+/*
+ * Fossil's `sql` command can't run in this process more than a few times:
+ * each run leaves one entry on Fossil's static db_protect stack, so about
+ * the 11th panics with "too many db_protect() calls" and aborts the whole
+ * app, and each run calls sqlite3_shutdown(), which crashes any other
+ * thread reading at that moment (stone, forum b8f7b45dab: opening the
+ * Console closed Stone; scripts/linux-app-sql-test.sh). So PluginHost
+ * answers an app's sql import here instead: on a read-only connection of
+ * its own, as stone_fossil_query, formatted as the shell formats
+ * `.mode list`, `.mode json` and `.mode quote` (Fossil's default).
+ */
+static int shell_put_json_text(char **b, size_t *l, size_t *c, const char *s) {
+    if (query_buf_append(b, l, c, "\"", 1)) return -1;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        char e[8];
+        if (*p == '"' || *p == '\\') { e[0] = '\\'; e[1] = (char)*p; if (query_buf_append(b, l, c, e, 2)) return -1; }
+        else if (*p < 0x20) {
+            const char *named = *p == '\n' ? "\\n" : *p == '\r' ? "\\r" : *p == '\t' ? "\\t"
+                              : *p == '\b' ? "\\b" : *p == '\f' ? "\\f" : NULL;
+            if (named == NULL) { snprintf(e, sizeof e, "\\u%04x", *p); named = e; }
+            if (query_buf_append(b, l, c, named, strlen(named))) return -1;
+        } else if (query_buf_append(b, l, c, (const char *)p, 1)) return -1;
+    }
+    return query_buf_append(b, l, c, "\"", 1);
+}
+
+static int shell_put_quoted(char **b, size_t *l, size_t *c, const char *s) {
+    if (query_buf_append(b, l, c, "'", 1)) return -1;
+    for (const char *p = s; *p; p++) {
+        if (*p == '\'' && query_buf_append(b, l, c, "'", 1)) return -1;
+        if (query_buf_append(b, l, c, p, 1)) return -1;
+    }
+    return query_buf_append(b, l, c, "'", 1);
+}
+
+int stone_fossil_query_shell(const char *repo_path, const char *sql, const char *mode,
+                             char **out_text) {
+    if (repo_path == NULL || sql == NULL || mode == NULL || out_text == NULL) return -1;
+    *out_text = NULL;
+    int json = strcmp(mode, "json") == 0, list = strcmp(mode, "list") == 0;
+    if (!json && !list && strcmp(mode, "quote") != 0) {
+        *out_text = strdup("Error: Stone answers an app's sql in .mode list, json or quote only");
+        return -1;
+    }
+    stoneLogMuted = 1;
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(repo_path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL) != SQLITE_OK
+        || db == NULL) {
+        if (db) sqlite3_close(db);
+        stoneLogMuted = 0;
+        *out_text = strdup("Error: unable to open the repository");
+        return -1;
+    }
+    sqlite3_busy_timeout(db, STONE_QUERY_BUSY_MS);
+    /* Only this repository: no ATTACH of other files on the phone. */
+    sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, 0);
+    size_t cap = 4096, len = 0;
+    char *buf = (char *)malloc(cap);
+    int failed = buf == NULL;
+    if (buf) buf[0] = '\0';
+    const char *next = sql;
+    char *error = NULL;
+    while (!failed && next && *next) {
+        sqlite3_stmt *stmt = NULL;
+        const char *tail = NULL;
+        if (sqlite3_prepare_v2(db, next, -1, &stmt, &tail) != SQLITE_OK) {
+            error = sqlite3_mprintf("Error: %s", sqlite3_errmsg(db));
+            break;
+        }
+        next = tail;
+        if (stmt == NULL) continue;   /* only whitespace or a comment was left */
+        int rows = 0, rc = SQLITE_DONE;
+        while (!failed && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            int n = sqlite3_column_count(stmt);
+            if (json) failed |= query_buf_append(&buf, &len, &cap, rows ? ",\n{" : "[{", rows ? 3 : 2);
+            for (int i = 0; i < n && !failed; i++) {
+                int type = sqlite3_column_type(stmt, i);
+                const char *text = (const char *)sqlite3_column_text(stmt, i);
+                char *real = NULL;   /* the shell prints REALs with %!.20g */
+                if (type == SQLITE_FLOAT && !list) real = sqlite3_mprintf("%!.20g", sqlite3_column_double(stmt, i));
+                if (real) text = real;
+                if (text == NULL) text = "";
+                if (i > 0) failed |= query_buf_append(&buf, &len, &cap, json || !list ? "," : "|", 1);
+                if (json) {
+                    const char *name = sqlite3_column_name(stmt, i);
+                    failed |= shell_put_json_text(&buf, &len, &cap, name ? name : "");
+                    failed |= query_buf_append(&buf, &len, &cap, ":", 1);
+                    if (type == SQLITE_NULL) failed |= query_buf_append(&buf, &len, &cap, "null", 4);
+                    else if (type == SQLITE_INTEGER || type == SQLITE_FLOAT)
+                        failed |= query_buf_append(&buf, &len, &cap, text, strlen(text));
+                    else failed |= shell_put_json_text(&buf, &len, &cap, text ? text : "");
+                } else if (list) {
+                    if (text) failed |= query_buf_append(&buf, &len, &cap, text, strlen(text));
+                } else {
+                    if (type == SQLITE_NULL) failed |= query_buf_append(&buf, &len, &cap, "NULL", 4);
+                    else if (type == SQLITE_INTEGER || type == SQLITE_FLOAT)
+                        failed |= query_buf_append(&buf, &len, &cap, text, strlen(text));
+                    else failed |= shell_put_quoted(&buf, &len, &cap, text ? text : "");
+                }
+                sqlite3_free(real);
+            }
+            if (json) failed |= query_buf_append(&buf, &len, &cap, "}", 1);
+            else failed |= query_buf_append(&buf, &len, &cap, "\n", 1);
+            rows++;
+        }
+        if (!failed && rc != SQLITE_DONE) error = sqlite3_mprintf("Error: %s", sqlite3_errmsg(db));
+        if (json && rows) failed |= query_buf_append(&buf, &len, &cap, "]\n", 2);
+        sqlite3_finalize(stmt);
+        if (error) break;
+    }
+    sqlite3_close(db);
+    stoneLogMuted = 0;
+    if (failed || error) {
+        free(buf);
+        *out_text = strdup(error ? error : "Error: out of memory");
+        sqlite3_free(error);
+        return -1;
+    }
+    *out_text = buf;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
