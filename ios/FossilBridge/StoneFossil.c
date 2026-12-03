@@ -26,6 +26,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zlib.h>
 
 /* Fossil's own bundled SQLite (extsrc/sqlite3.c, compiled into this same
  * archive -- see build-fossil-xcframework.sh/linux-crosslink-test.sh). Used
@@ -961,6 +962,105 @@ static int shell_put_json_text(char **b, size_t *l, size_t *c, const char *s) {
     return query_buf_append(b, l, c, "\"", 1);
 }
 
+/* Fossil's SQL function content(NAME) for an app's reader: the artifact's
+ * bytes, NULL when the name matches no artifact, one only by prefix, or a
+ * phantom. NAME is a hash or a unique hash prefix of 4 or more hex digits
+ * (Fossil's own also takes tag names; no app has asked for those). It is
+ * done here, on the reader's own connection, since Fossil's content() needs
+ * Fossil's globals (forum b8f7b45dab: the Console reads posts with it). */
+int delta_output_size(const char *zDelta, int lenDelta);
+int delta_apply(const char *zSrc, int lenSrc, const char *zDelta, int lenDelta, char *zOut);
+
+static int shell_blob_bytes(sqlite3 *db, sqlite3_int64 rid, unsigned char **out, int *out_len) {
+    sqlite3_stmt *q = NULL;
+    int ok = 0;
+    *out = NULL; *out_len = 0;
+    if (sqlite3_prepare_v2(db, "SELECT content FROM blob WHERE rid=?1 AND size>=0", -1, &q, NULL) != SQLITE_OK)
+        return 0;
+    sqlite3_bind_int64(q, 1, rid);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        const unsigned char *z = (const unsigned char *)sqlite3_column_blob(q, 0);
+        int n = sqlite3_column_bytes(q, 0);
+        if (z != NULL && n >= 4) {
+            /* Fossil's compressed form: the size, 4 bytes big-endian, then zlib. */
+            uLongf size = ((uLongf)z[0] << 24) | ((uLongf)z[1] << 16) | ((uLongf)z[2] << 8) | z[3];
+            /* A corrupt size must not ask for gigabytes, nor pass INT_MAX. */
+            uLongf most = (uLongf)sqlite3_limit(db, SQLITE_LIMIT_LENGTH, -1);
+            unsigned char *bytes = size <= most ? (unsigned char *)malloc(size + 1) : NULL;
+            if (bytes != NULL && uncompress(bytes, &size, z + 4, (uLong)(n - 4)) == Z_OK) {
+                bytes[size] = 0;
+                *out = bytes; *out_len = (int)size; ok = 1;
+            } else {
+                free(bytes);
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    return ok;
+}
+
+static void shell_content(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void)argc;
+    sqlite3 *db = sqlite3_context_db_handle(ctx);
+    const char *name = (const char *)sqlite3_value_text(argv[0]);
+    size_t n = name ? strlen(name) : 0;
+    if (n < 4 || n > 64) return;
+    char lower[65];
+    for (size_t i = 0; i < n; i++) {
+        char c = name[i];
+        if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return;
+        lower[i] = c;
+    }
+    lower[n] = 0;
+    sqlite3_stmt *q = NULL;
+    sqlite3_int64 rid = 0;
+    if (sqlite3_prepare_v2(db, "SELECT rid FROM blob WHERE uuid>=?1 AND uuid<?1||'g' LIMIT 2", -1, &q, NULL) != SQLITE_OK)
+        return;
+    sqlite3_bind_text(q, 1, lower, -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(q) == SQLITE_ROW) {
+        rid = sqlite3_column_int64(q, 0);
+        if (sqlite3_step(q) == SQLITE_ROW) rid = 0;   /* ambiguous prefix */
+    }
+    sqlite3_finalize(q);
+    if (rid == 0) return;
+    /* The delta chain, newest first, down to a full artifact. */
+    sqlite3_int64 *chain = NULL;
+    int depth = 0, cap = 0;
+    if (sqlite3_prepare_v2(db, "SELECT srcid FROM delta WHERE rid=?1", -1, &q, NULL) != SQLITE_OK) return;
+    sqlite3_int64 at = rid;
+    for (;;) {
+        sqlite3_reset(q);
+        sqlite3_bind_int64(q, 1, at);
+        if (sqlite3_step(q) != SQLITE_ROW) break;
+        if (depth == cap) {
+            sqlite3_int64 *more = cap < 1000000 ? (sqlite3_int64 *)realloc(chain, sizeof *chain * (size_t)(cap = cap ? cap * 2 : 64)) : NULL;
+            if (more == NULL) { free(chain); sqlite3_finalize(q); return; }
+            chain = more;
+        }
+        chain[depth++] = at;
+        at = sqlite3_column_int64(q, 0);
+    }
+    sqlite3_finalize(q);
+    unsigned char *base = NULL;
+    int base_len = 0;
+    if (!shell_blob_bytes(db, at, &base, &base_len)) { free(chain); return; }
+    while (depth > 0) {
+        unsigned char *delta = NULL;
+        int delta_len = 0;
+        if (!shell_blob_bytes(db, chain[--depth], &delta, &delta_len)) { free(base); free(chain); return; }
+        int size = delta_output_size((const char *)delta, delta_len);
+        char *next = size >= 0 && size <= sqlite3_limit(db, SQLITE_LIMIT_LENGTH, -1) ? (char *)malloc((size_t)size + 1) : NULL;
+        int got = next ? delta_apply((const char *)base, base_len, (const char *)delta, delta_len, next) : -1;
+        free(delta);
+        free(base);
+        if (got < 0) { free(next); free(chain); return; }
+        base = (unsigned char *)next; base_len = got;
+    }
+    free(chain);
+    sqlite3_result_blob(ctx, base, base_len, free);
+}
+
 static int shell_put_quoted(char **b, size_t *l, size_t *c, const char *s) {
     if (query_buf_append(b, l, c, "'", 1)) return -1;
     for (const char *p = s; *p; p++) {
@@ -991,6 +1091,7 @@ int stone_fossil_query_shell(const char *repo_path, const char *sql, const char 
     sqlite3_busy_timeout(db, STONE_QUERY_BUSY_MS);
     /* Only this repository: no ATTACH of other files on the phone. */
     sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, 0);
+    sqlite3_create_function(db, "content", 1, SQLITE_UTF8, NULL, shell_content, NULL, NULL);
     size_t cap = 4096, len = 0;
     char *buf = (char *)malloc(cap);
     int failed = buf == NULL;

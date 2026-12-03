@@ -24,6 +24,8 @@ final class HangLog: @unchecked Sendable {
     /// Entries come from the watchdog's thread and from `fault`.
     private let fileLock = NSLock()
     private var recent: [String] = []
+    private var appFaults: [String: Date] = [:]
+    private var appFaultCount = 0
     private var watching = false
     /// Changes each time Stone comes to the front, so a check that spanned
     /// a suspension is never counted as a hang.
@@ -67,6 +69,25 @@ final class HangLog: @unchecked Sendable {
                       + (recent.isEmpty ? "nothing noted" : recent.joined(separator: "; ")))
     }
 
+    /// An app's failure (a failed import, a page that answered 500), kept
+    /// so the cause isn't lost behind a bare status (forum b8f7b45dab). An
+    /// app can fail in a loop, so the same key is written at most once a
+    /// minute and at most 30 app entries a launch, leaving room for hangs.
+    static func appFault(_ key: String, _ what: String) {
+        let now = Date()
+        shared.lock.lock()
+        let last = shared.appFaults[key]
+        let fresh = last == nil || now.timeIntervalSince(last!) >= 60
+        let room = shared.appFaultCount < 30
+        if fresh && room {
+            shared.appFaults[key] = now
+            shared.appFaultCount += 1
+        }
+        let count = shared.appFaultCount
+        shared.lock.unlock()
+        guard fresh && room else { return }
+        fault(count == 30 ? "\(what) (Stone logs no more app failures until it restarts.)" : what)
+    }
     /// Stone came to the front (true) or left it (false).
     func setWatching(_ on: Bool) {
         lock.lock()

@@ -10,6 +10,7 @@
  *   driver print REPO MODE SQL     prints stone_fossil_query_shell's answer,
  *                                  for linux-app-sql-test.sh to compare with
  *                                  the Fossil CLI's
+ *   driver markdown REPO FILE N  Fossil's markdown render of FILE, N times
  *   driver stress REPO SECONDS     the Console's two imports in a loop
  *                                  while 4 threads read the repository
  */
@@ -45,8 +46,23 @@ int main(int argc, char **argv) {
         free(out);
         return rc == 0 ? 0 : 1;
     }
+    if (argc == 5 && !strcmp(argv[1], "markdown")) {
+        /* The Console's other import with input: Fossil's markdown render of
+         * a file, in process, N times; each must render and none may abort. */
+        int n = atoi(argv[4]), good = 0;
+        for (int i = 0; i < n; i++) {
+            char *args[] = {"test-markdown-render", "--safe", argv[3], "-R", argv[2], NULL};
+            char *out = NULL;
+            int rc = stone_fossil_run(5, args, &out);
+            if (rc == 0 && out && strstr(out, "<a href=")) good++;
+            else if (i == 0) fprintf(stderr, "rc %d: %.300s\n", rc, out ? out : "");
+            free(out);
+        }
+        printf("%d of %d markdown renders in process answered\n", good, n);
+        return good == n ? 0 : 1;
+    }
     if (argc != 4 || strcmp(argv[1], "stress") != 0) {
-        fprintf(stderr, "usage: %s print REPO MODE SQL | stress REPO SECONDS\n", argv[0]);
+        fprintf(stderr, "usage: %s print REPO MODE SQL | markdown REPO FILE N | stress REPO SECONDS\n", argv[0]);
         return 2;
     }
     repo = argv[2];

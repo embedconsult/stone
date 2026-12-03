@@ -306,6 +306,7 @@ struct VerifyView: View {
         session.auto.append(await hangIsLogged())
         session.auto.append(await stalledSyncEnds())
         session.auto.append(await appSqlAnswers())
+        session.auto.append(await appReadsPost())
         session.auto.append(contentsOf: await appsRun())
         session.auto.append(contentsOf: await syncsShowTruth())
 
@@ -411,6 +412,34 @@ struct VerifyView: View {
         let right = replies.filter { !code.isEmpty && $0.contains(code) }.count
         outcome.passed = right == 20
         outcome.detail = "\(right) of 20 gave \(repo.name)'s project code"
+        return outcome
+    }
+
+    /// The Console's way of reading a post (forum b8f7b45dab, its 500): the
+    /// text by Fossil's content() through the app reader, then rendered by
+    /// `fossil test-markdown-render --safe -` with the text as input.
+    private func appReadsPost() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "An app reads an artifact with content() and renders Markdown it passes as input")
+        guard let repo = store.repos.first else {
+            outcome.passed = nil
+            outcome.detail = "no repositories on this phone"
+            return outcome
+        }
+        let place = PluginHost.place(repo, store)
+        let context = PluginHost.Context(home: place, others: [])
+        let script = ".mode json\nSELECT CAST(content(uuid) AS TEXT) AS c FROM blob WHERE rid=(SELECT objid FROM event WHERE type='ci' ORDER BY (objid IN (SELECT rid FROM delta)) DESC, mtime DESC LIMIT 1);\n"
+        let (read, html, error) = await Task.detached { () -> (String, String, String) in
+            let read = PluginHost.sql(["sql", "--readonly"], input: script, path: place.path)
+            let render = PluginHost.fossil(["args": ["test-markdown-render", "--safe", "-"],
+                                            "input": "A [link](https://example.com)\n", "repository": place.name], context)
+            return ((read["output"] as? String ?? "") + (read["error"] as? String ?? ""),
+                    render["output"] as? String ?? "", render["error"] as? String ?? "")
+        }.value
+        let readOK = read.contains("D 20") && read.contains("Z ")
+        let renderOK = html.contains("<a href=\"https://example.com\">link</a>")
+        outcome.passed = readOK && renderOK
+        outcome.detail = (readOK ? "content() read a check-in of \(repo.name)" : "content() gave: \(read.prefix(120))")
+            + "; " + (renderOK ? "the Markdown rendered" : "the render gave: \((error.isEmpty ? html : error).prefix(120))")
         return outcome
     }
 

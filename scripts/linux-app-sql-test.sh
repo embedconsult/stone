@@ -48,6 +48,30 @@ lines' AS nl;" \
     fi
   done
 done
+# content(), as the Console reads forum posts (forum b8f7b45dab, its 500):
+# every artifact of a repository with deltas, full and by prefix, plus none.
+CREPO="${WORK}/content.fossil"
+"${FOSSIL_CLI}" init "${CREPO}" >/dev/null
+( mkdir -p "${WORK}/co" && cd "${WORK}/co" && "${FOSSIL_CLI}" open --nested "${CREPO}" >/dev/null &&
+  for i in 1 2 3 4 5; do seq 1 $((i * 400)) > f.txt; "${FOSSIL_CLI}" add f.txt >/dev/null 2>&1 || true
+    "${FOSSIL_CLI}" commit -m "change ${i}" --no-warnings >/dev/null; done )
+if [[ "$("${FOSSIL_CLI}" sql -R "${CREPO}" "SELECT count(*) FROM delta;")" == "0" ]]; then
+  echo "DIFFERS: the content test repository has no deltas"; failed=1
+fi
+for sql in "SELECT uuid, CAST(content(uuid) AS TEXT) FROM blob ORDER BY rid;" \
+           "SELECT CAST(content(substr(uuid,1,12)) AS TEXT) FROM blob ORDER BY rid;"; do
+  want="$("${FOSSIL_CLI}" sql -R "${CREPO}" ".mode json" "${sql}"; echo .)"
+  got="$("${WORK}/app-sql-test" print "${CREPO}" json "${sql}"; echo .)"
+  if [[ "${want}" != "${got}" ]]; then
+    echo "DIFFERS for: ${sql}"; printf '%s\n' "--- Fossil's shell:" "${want%.}" "--- Stone:" "${got%.}" | head -20
+    failed=1
+  fi
+done
+# A name that matches nothing is NULL here; Fossil's shell quits on it.
+if [[ "$("${WORK}/app-sql-test" print "${CREPO}" json "SELECT content('ffffffffffffffff') IS NULL AS none;")" != '[{"none":1}]' ]]; then
+  echo "DIFFERS: content() of an unknown name must be NULL"; failed=1
+fi
+
 if ! { "${WORK}/app-sql-test" print "${REPO}" json "SELECT nosuch FROM nowhere;" || true; } | grep -q "^Error: "; then
   echo "DIFFERS: a bad query must answer with an Error: line"; failed=1
 fi
@@ -56,5 +80,7 @@ if ! { "${WORK}/app-sql-test" print "${REPO}" list "ATTACH '${REPO}' AS other; S
 fi
 [[ ${failed} == 0 ]] && echo "PASS: answers match Fossil's shell in .mode list, json and quote."
 
+printf '# Post\n\nA [link](https://example.com) and **bold** text.\n' > "${WORK}/post.md"
+"${WORK}/app-sql-test" markdown "${REPO}" "${WORK}/post.md" 200 || failed=1
 "${WORK}/app-sql-test" stress "${REPO}" 5
 exit ${failed}
