@@ -484,18 +484,26 @@ enum HostV1 {
         if let extra = fields.keys.first(where: { !allowed.contains($0) }) {
             return error("invalid", "\(operation) takes no field \(extra)")
         }
-        var name: String?
+        // `repository` is a full Fossil project code; names are only for
+        // display (docs/wasm-host.md, OCX in ollama forum 3038d455df).
+        let place: PluginHost.Place
         if let given = fields["repository"] {
-            guard let text = given as? String, !text.isEmpty else { return error("invalid", "repository must be a project name") }
-            name = text
-        }
-        // A name two repositories share is ambiguous, never the first found.
-        if let name, (host.home.map { [$0] } ?? []).filter({ $0.name == name }).count
-            + host.others.filter({ $0.name == name }).count > 1 {
-            return error("invalid", "two repositories on this phone are named \(name)")
-        }
-        guard let place = host.place(name) else {
-            return error("not_found", name.map { "This phone doesn't carry \($0)." } ?? "This app's repository isn't on this phone.")
+            // Fossil writes project codes as lowercase hex; a name is no code.
+            guard let code = given as? String, isHash(code) else {
+                return error("invalid", "repository must be a full Fossil project code in lowercase hex")
+            }
+            let matches = ((host.home.map { [$0] } ?? []) + host.others).filter { !$0.code.isEmpty && $0.code == code }
+            // Two copies of one project are ambiguous, never the first found:
+            // neither is open, as with two copies of the app's own (context).
+            guard matches.count == 1 else {
+                return error("not_found", matches.isEmpty
+                    ? "no repository with project code \(code) is open to this app"
+                    : "this phone holds two copies of project \(code), so neither is open to this app")
+            }
+            place = matches[0]
+        } else {
+            guard let home = host.home else { return error("not_found", "This app's repository isn't on this phone.") }
+            place = home
         }
         guard let text = fields["text"] as? String else { return error("invalid", "\(operation) needs text") }
         guard text.utf8.count <= textLimit else { return error("limit", "the text is over 1 MiB") }

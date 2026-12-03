@@ -536,6 +536,12 @@ struct VerifyView: View {
             let message = "```json\n{\"ocx\": 2, \"re\": \"abc\", \"stop\": {}}\n```\n"
             let envelope = HostV1.fossil(["operation": "forum_post", "to": first, "text": message], post)
             let unknown = HostV1.fossil(["operation": "forum_delete", "text": "x"], post)
+            // repository is a project code: a name is invalid, an unknown code not found.
+            let byCode = HostV1.fossil(["operation": "markdown", "repository": place.code, "text": "x"], post)["html"] != nil
+            let byName = HostV1.fossil(["operation": "markdown", "repository": place.name, "text": "x"], post)
+            let byOther = HostV1.fossil(["operation": "markdown", "repository": String(repeating: "0", count: 40), "text": "x"], post)
+            func code(_ r: [String: Any]) -> String? { (r["error"] as? [String: Any])?["code"] as? String }
+            let scoped = byCode && code(byName) == "invalid" && code(byOther) == "not_found"
             let blank = HostV1.fossil(["operation": "forum_post", "title": "   ", "text": "x"], post)
             let html = HostV1.fossil(["operation": "markdown", "text": "A [link](https://example.com)"], post)["html"] as? String ?? ""
             let both = FossilQuery.rows(path, "SELECT count(*) FROM forumpost f JOIN blob b ON b.rid=f.fpid WHERE b.uuid IN ('\(first)','\(second)')")
@@ -546,8 +552,8 @@ struct VerifyView: View {
             let unsent = (thread["received"] as? Bool) == false && (reply["received"] as? Bool) == false
             let denied = ((refused["error"] as? [String: Any])?["code"] as? String) == "denied"
             let rendered = html.contains("<a href=\"https://example.com\">link</a>")
-            return ("found \(found), received false \(unsent), GET refused \(denied), OCX message refused \(invalid) (posts \(posts)), unknown operation and blank title invalid \(others), markdown \(rendered)",
-                    found && unsent && denied && invalid && others && rendered)
+            return ("found \(found), received false \(unsent), GET refused \(denied), OCX message refused \(invalid) (posts \(posts)), unknown operation and blank title invalid \(others), repository by project code only \(scoped), markdown \(rendered)",
+                    found && unsent && denied && invalid && others && scoped && rendered)
         }.value
         outcome.passed = ok
         outcome.detail = summary
