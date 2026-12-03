@@ -308,6 +308,7 @@ struct VerifyView: View {
         session.auto.append(await appSqlAnswers())
         session.auto.append(await appReadsPost())
         session.auto.append(failedFetchSaysWhy())
+        session.auto.append(await hostV1Writes())
         session.auto.append(contentsOf: await appsRun())
         session.auto.append(contentsOf: await syncsShowTruth())
 
@@ -416,6 +417,39 @@ struct VerifyView: View {
         return outcome
     }
 
+    /// ocx_host_v1's fossil forum_post and markdown, as the Console will
+    /// post inside Stone (ollama docs/wasm-host.md; received agreed in ollama
+    /// forum fbf5a142e9): on a new repository with no server, a POST run
+    /// starts a thread and replies in it, each found again in the forum
+    /// under the hash given, received false; a GET run is refused; markdown
+    /// renders a link.
+    private func hostV1Writes() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "An app's forum_post starts a thread and replies, only on a POST, and markdown renders")
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent("v1-\(UUID().uuidString).fossil").path
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        _ = await FossilEngine.shared.run(["init", path])
+        let place = PluginHost.Place(name: "v1-check", path: path, login: "stone", code: PluginHost.projectCode(path))
+        let post = PluginHost.Context(home: place, others: [], writable: true)
+        let get = PluginHost.Context(home: place, others: [], writable: false)
+        let (summary, ok) = await Task.detached { () -> (String, Bool) in
+            let thread = HostV1.fossil(["operation": "forum_post", "title": "Verify", "text": "First"], post)
+            guard let first = thread["hash"] as? String else { return ("thread: \(thread)", false) }
+            let reply = HostV1.fossil(["operation": "forum_post", "to": first, "text": "Second"], post)
+            guard let second = reply["hash"] as? String else { return ("reply: \(reply)", false) }
+            let refused = HostV1.fossil(["operation": "forum_post", "to": first, "text": "Third"], get)
+            let html = HostV1.fossil(["operation": "markdown", "text": "A [link](https://example.com)"], post)["html"] as? String ?? ""
+            let both = FossilQuery.rows(path, "SELECT count(*) FROM forumpost f JOIN blob b ON b.rid=f.fpid WHERE b.uuid IN ('\(first)','\(second)')")
+            let found = both.first?.first == "2"
+            let unsent = (thread["received"] as? Bool) == false && (reply["received"] as? Bool) == false
+            let denied = ((refused["error"] as? [String: Any])?["code"] as? String) == "denied"
+            let rendered = html.contains("<a href=\"https://example.com\">link</a>")
+            return ("found \(found), received false \(unsent), GET refused \(denied), markdown \(rendered)",
+                    found && unsent && denied && rendered)
+        }.value
+        outcome.passed = ok
+        outcome.detail = summary
+        return outcome
+    }
     /// A run that traps while answering a page's fetch answers with JSON
     /// {"error": why}, so the page can say why (ocx-console forum
     /// 8cde6f1077: "Couldn't post the message." with no cause).
