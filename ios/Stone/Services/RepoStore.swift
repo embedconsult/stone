@@ -99,7 +99,6 @@ final class RepoStore: ObservableObject {
 
     private let engine = FossilEngine.shared
     private let fileManager = FileManager.default
-    private var loggedFaults: Set<String> = []
 
     init() {
         load()
@@ -284,12 +283,8 @@ final class RepoStore: ObservableObject {
         syncingRepos.insert(repo.id)
         defer { syncingRepos.remove(repo.id) }
         do {
-            // Only posts recorded before this sync began can have gone with it.
-            let pending = AppPosts.pending(repo.fileName)
             let output = try await runSync(repo)
-            let status = Self.status(forOutput: output)
-            record(status, trigger: trigger, log: output, for: repo.id)
-            if case .success = status { await confirmAppPosts(repo, pending, trigger: trigger, log: output) }
+            record(Self.status(forOutput: output), trigger: trigger, log: output, for: repo.id)
             return output
         } catch {
             var log = error.localizedDescription
@@ -297,57 +292,6 @@ final class RepoStore: ObservableObject {
             record(Self.status(for: error), trigger: trigger, log: log, for: repo.id)
             throw error
         }
-    }
-
-    /// After a sync, the server confirms each app post still pending on
-    /// this phone (AppPosts, from ocx_host_v1's forum_post). One it has is
-    /// done; one it lacks is a fault shown as this sync's result, with the
-    /// cause when the server says it: a login without Check-In (`i`) gets
-    /// "pull only", which Fossil's client never prints, so the post would
-    /// otherwise sit on the phone with "Synced" shown (One Place, Dec 3).
-    /// Nothing is retried here; Fossil's next sync offers the post again.
-    /// A post the server never takes keeps the repository's sync shown as
-    /// failed, by design: it is only on this phone until someone acts.
-    /// Checked only after a sync that succeeded, so a more specific failure
-    /// (a refused login, a local fault) is never overwritten.
-    func confirmAppPosts(_ repo: Repo, _ pending: [String], trigger: SyncTrigger, log: String) async {
-        let key = repo.fileName
-        guard !pending.isEmpty, let remote = repo.remoteURL, !remote.isEmpty,
-              let session = RemoteSession(remoteURL: remote, password: CredentialStore.password(for: repo.id)) else { return }
-        var missing: [String] = []
-        for hash in pending {
-            do {
-                if try await session.hasArtifact(hash) { AppPosts.remove(hash, key) } else { missing.append(hash) }
-            } catch {
-                let why = "Stone couldn't check that the server has an app's post \(hash.prefix(10)): \(error.localizedDescription)"
-                logOnce("confirm \(repo.name)", "\(repo.name): \(why)")
-                record(.failure(why), trigger: trigger, log: log, for: repo.id)
-                return
-            }
-        }
-        guard !missing.isEmpty else { return }
-        let posts = missing.map { String($0.prefix(10)) }.joined(separator: ", ")
-        let status: RepoSyncStatus
-        if await session.canCheckIn() == false {
-            status = .authFailed("Pull only: this login has no Check-In (i) on the server, so it took nothing from this phone. "
-                                 + "An app's post (\(posts)) is only on this phone.")
-        } else {
-            status = .failure("The server doesn't have an app's post (\(posts)) after this sync; it is only on this phone.")
-        }
-        let text: String
-        switch status {
-        case .authFailed(let s), .failure(let s): text = s
-        default: text = ""
-        }
-        logOnce("unconfirmed \(repo.name) \(posts)", "\(repo.name): \(text)")
-        record(status, trigger: trigger, log: log, for: repo.id)
-    }
-    /// A fault that repeats on every sync is written to the Hang Log once a
-    /// launch, so a stuck post doesn't use up the log's app-fault budget.
-    private func logOnce(_ key: String, _ what: String) {
-        guard !loggedFaults.contains(key) else { return }
-        loggedFaults.insert(key)
-        HangLog.fault(what)
     }
 
     /// Posted when a repo's sync ends, whatever its result; app pages'
@@ -670,7 +614,6 @@ final class RepoStore: ObservableObject {
     }
 
     func delete(_ repo: Repo) {
-        AppPosts.clear(repo.fileName)
         try? fileManager.removeItem(at: fileURL(for: repo))
         CredentialStore.delete(for: repo.id)
         repos.removeAll { $0.id == repo.id }
