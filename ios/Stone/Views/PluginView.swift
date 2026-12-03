@@ -116,6 +116,10 @@ final class PluginSchemeHandler: NSObject, WKURLSchemeHandler, ObservableObject 
         let method = request.httpMethod ?? "GET"
         let body = request.httpBody ?? request.httpBodyStream.map(Self.read) ?? Data()
         let type = request.value(forHTTPHeaderField: "Content-Type") ?? ""
+        // A page's own fetch, not a page being opened: a failed run answers
+        // it with JSON {"error": why}, which a page script can show.
+        let fetched = request.mainDocumentURL != url
+            && !(request.value(forHTTPHeaderField: "Accept") ?? "").contains("text/html")
         let id = ObjectIdentifier(task)
         if method == "GET", url.path.hasSuffix("/chat-poll") {
             let label = url.path.dropLast("/chat-poll".count).split(separator: "/").last.map(String.init)
@@ -139,14 +143,15 @@ final class PluginSchemeHandler: NSObject, WKURLSchemeHandler, ObservableObject 
             let result = await PluginHost.run(module, context, method: method, path: url.path, query: url.query ?? "",
                                               body: body, contentType: type)
             guard !stopped.contains(id) else { return }
-            let (status, headers, page) = Self.response(result)
+            let (status, headers, page) = Self.response(result, json: fetched, request: "\(method) \(url.path)")
             if status >= 500 {
                 // The page may show only the status; the Hang Log keeps why.
-                let text = result.code != 0 || result.output.isEmpty
-                    ? (result.error.isEmpty ? "exit \(result.code)" : result.error)
-                    : String(decoding: page.prefix(300), as: UTF8.self)
-                let why = text.prefix(300).split(separator: "\n").prefix(3).joined(separator: " ")
-                HangLog.appFault("page \(url.path) \(status)", "An app's page \(url.path) answered \(status): \(why)")
+                let failed = result.code != 0 || result.output.isEmpty
+                let text = failed
+                    ? Self.failure(result, request: "\(method) \(url.path)")
+                    : "An app's page \(method) \(url.path) answered \(status): " + String(decoding: page.prefix(300), as: UTF8.self)
+                let line = text.prefix(600).split(separator: "\n").prefix(4).joined(separator: " ")
+                HangLog.appFault("page \(url.path) \(status)", line)
             }
             let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
             task.didReceive(response)
@@ -188,6 +193,16 @@ final class PluginSchemeHandler: NSObject, WKURLSchemeHandler, ObservableObject 
             }
         }
     }
+    /// Why a run gave no page, in words: the module's error, what it was
+    /// answering, and what a wasm "unreachable" trap means.
+    static func failure(_ result: WasmRunner.Result, request: String) -> String {
+        var why = "The app stopped" + (request.isEmpty ? "" : " while answering \(request)") + ": "
+            + (result.error.isEmpty ? "exit \(result.code), no page" : result.error.trimmingCharacters(in: .whitespacesAndNewlines))
+        if result.code != 0, result.error.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("unreachable") {
+            why += " (the module ended itself; in a Crystal app, an error it raised, which WebAssembly can't catch)"
+        }
+        return why
+    }
     private static func read(_ stream: InputStream) -> Data {
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 16 * 1024)
@@ -202,11 +217,18 @@ final class PluginSchemeHandler: NSObject, WKURLSchemeHandler, ObservableObject 
     }
 
     /// The CGI response split into status, headers and page; a failed run
-    /// becomes a page saying why.
-    static func response(_ result: WasmRunner.Result) -> (Int, [String: String], Data) {
+    /// becomes a page saying why, or, for a page's own fetch (`json`),
+    /// {"error": why}: the Console shows a fetch's "error", and an HTML page
+    /// it can't parse left only "Couldn't post the message." (ocx-console
+    /// forum 8cde6f1077).
+    static func response(_ result: WasmRunner.Result, json: Bool = false, request: String = "") -> (Int, [String: String], Data) {
         let output = result.output
         guard result.code == 0, !output.isEmpty else {
-            let why = result.error.isEmpty ? "exit \(result.code)" : result.error
+            let why = failure(result, request: request)
+            if json {
+                let data = (try? JSONSerialization.data(withJSONObject: ["error": why])) ?? Data("{}".utf8)
+                return (500, ["Content-Type": "application/json"], data)
+            }
             let page = "<!doctype html><meta name=\"viewport\" content=\"width=device-width\"><h3>The plugin failed</h3><pre>"
                 + why.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;") + "</pre>"
             return (500, ["Content-Type": "text/html; charset=utf-8"], Data(page.utf8))
