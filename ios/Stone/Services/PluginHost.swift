@@ -566,7 +566,46 @@ enum HostV1 {
             return error("unknown_outcome", "Stone can't tell whether the post was recorded; read the thread before trying again")
         }
         let path = place.path
+        AppPosts.add(hash, URL(fileURLWithPath: path).lastPathComponent)
         DispatchQueue.main.async { NotificationCenter.default.post(name: wrote, object: path) }
         return ["hash": hash, "moderated": false, "received": false]
+    }
+}
+
+/// App posts recorded on this phone that the server hasn't yet confirmed,
+/// by repository file name (stable across app updates, unlike the
+/// container path), kept across launches; RepoStore.confirmAppPosts
+/// checks them after each sync of that repository.
+enum AppPosts {
+    private static let key = "StoneAppPostsPending"
+    private static let lock = NSLock()
+
+    static func clear(_ path: String) {
+        lock.lock(); defer { lock.unlock() }
+        var all = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        all.removeValue(forKey: path)
+        UserDefaults.standard.set(all, forKey: key)
+    }
+
+    static func pending(_ path: String) -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        return (UserDefaults.standard.dictionary(forKey: key)?[path] as? [String]) ?? []
+    }
+
+    static func add(_ hash: String, _ path: String) {
+        lock.lock(); defer { lock.unlock() }
+        var all = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        var list = (all[path] as? [String]) ?? []
+        if !list.contains(hash) { list.append(hash) }
+        all[path] = list
+        UserDefaults.standard.set(all, forKey: key)
+    }
+
+    static func remove(_ hash: String, _ path: String) {
+        lock.lock(); defer { lock.unlock() }
+        var all = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        let list = ((all[path] as? [String]) ?? []).filter { $0 != hash }
+        if list.isEmpty { all.removeValue(forKey: path) } else { all[path] = list }
+        UserDefaults.standard.set(all, forKey: key)
     }
 }

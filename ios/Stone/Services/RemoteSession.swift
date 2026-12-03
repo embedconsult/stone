@@ -128,6 +128,64 @@ actor RemoteSession {
         }
     }
 
+    /// Whether the server holds the artifact `hash`, as the signed-in login
+    /// sees it: HEAD `raw/HASH` answers 200 when it does, and redirects home
+    /// when it doesn't (Fossil's rawartifact_page). A redirect to the login
+    /// page means the login can't read it: notAuthenticated, not "absent".
+    /// For an app's forum_post: after a sync, the server confirms it has the
+    /// post (received, ollama forum fbf5a142e9).
+    /// With no saved login it asks as anyone, which a server with public
+    /// read access answers.
+    func hasArtifact(_ hash: String) async throws -> Bool {
+        guard let username, !username.isEmpty, let password, !password.isEmpty else { return try await rawHas(hash) }
+        if !loggedIn { try await login() }
+        do {
+            return try await rawHas(hash)
+        } catch RemoteError.notAuthenticated {
+            loggedIn = false
+            try await login()
+            return try await rawHas(hash)
+        }
+    }
+
+    private func rawHas(_ hash: String) async throws -> Bool {
+        var req = URLRequest(url: url(for: "raw/\(hash)"))
+        req.httpMethod = "HEAD"
+        let (_, response) = try await urlSession.data(for: req, delegate: NoRedirect())
+        guard let http = response as? HTTPURLResponse else { throw RemoteError.badResponse }
+        switch http.statusCode {
+        case 200...299: return true
+        case 301, 302, 303, 307, 308:
+            let to = http.value(forHTTPHeaderField: "Location") ?? ""
+            if to.contains("/login?") || to.hasSuffix("/login") { throw RemoteError.notAuthenticated }
+            return false
+        case 401: throw RemoteError.notAuthenticated
+        case 404: return false
+        default: throw RemoteError.http(http.statusCode)
+        }
+    }
+
+    /// Whether the signed-in login may push (Fossil's effective Check-In,
+    /// /json/cap's permissionFlags.checkin, inherited capabilities
+    /// included: the flag Fossil's "pull only" refusal tests), or nil when
+    /// the server doesn't say.
+    func canCheckIn() async -> Bool? {
+        let anonymous = (username ?? "").isEmpty || (password ?? "").isEmpty
+        guard let data = try? await (anonymous ? rawGet("json/cap", query: []) : get("json/cap")),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let payload = object["payload"] as? [String: Any],
+              let flags = payload["permissionFlags"] as? [String: Any] else { return nil }
+        return flags["checkin"] as? Bool
+    }
+
+    /// Hands a redirect back as the answer instead of following it.
+    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest) async -> URLRequest? {
+            nil
+        }
+    }
     /// Makes the next request log in again, for an answer that says the
     /// cookie is no longer accepted without saying so with a 401 (Fossil's
     /// `/chat-poll` answers 200 with an error row).
