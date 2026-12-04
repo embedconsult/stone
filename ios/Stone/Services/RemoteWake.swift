@@ -17,6 +17,11 @@ struct ChatPollAnswer: Equatable {
     let isError: Bool
     /// Every row as sent: a session's steps among them.
     var lines: [ChatLine] = []
+    /// Every live row as written, for ChatCache: no deleted rows and no
+    /// deletion records.
+    var raw: [CachedChatLine] = []
+    /// The ids deletion records remove (a row's `mdel`).
+    var deleted: [Int] = []
 
     static func parse(_ data: Data) -> ChatPollAnswer? {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -32,7 +37,17 @@ struct ChatPollAnswer: Equatable {
             line?.id = msg["msgid"] as? Int
             return line
         }
-        return ChatPollAnswer(lastID: ids.max(), rows: msgs.count, isError: false, lines: lines)
+        var raw: [CachedChatLine] = []
+        var deleted: [Int] = []
+        for msg in msgs {
+            guard let id = msg["msgid"] as? Int else { continue }
+            if let gone = msg["mdel"] as? Int, gone != 0 { deleted.append(gone); continue }
+            guard let from = msg["xfrom"] as? String, let text = msg["xmsg"] as? String,
+                  let time = msg["mtime"] as? String else { continue }
+            raw.append(CachedChatLine(id: id, time: time, from: from, text: text))
+        }
+        return ChatPollAnswer(lastID: ids.max(), rows: msgs.count, isError: false, lines: lines,
+                              raw: raw, deleted: deleted)
     }
 }
 
@@ -110,6 +125,144 @@ final class SessionSteps: ObservableObject {
     }
 }
 
+/// One chat line as its server wrote it, for an app's chat_read.
+struct CachedChatLine: Equatable {
+    let id: Int
+    /// chat-poll's "YYYY-MM-DDTHH:MM:SSZ", as sent.
+    let time: String
+    let from: String
+    /// As written (raw=1), untrimmed.
+    let text: String
+}
+
+/// The recent chat lines of each repository, as written, so an app's
+/// chat_read answers from the phone and never waits on the network (the
+/// maintainer's choice B, ocx-console forum 127159f426, of Stone's design,
+/// stone forum 127147a55f). RemoteWake fills it while it follows a
+/// repository; opening an app seeds its repository's lines and has it
+/// followed while the app is open, Automatic Sync on or off. Each
+/// repository's lines are bound to the remote they came from (server and
+/// login): a changed remote starts it over. Locked, not an actor, because
+/// an app's run reads it synchronously off the main thread.
+final class ChatCache: @unchecked Sendable {
+    static let shared = ChatCache()
+
+    /// Lines kept per repository, and how many a seed asks for.
+    static let kept = 500
+
+    struct Entry: Equatable {
+        /// The remote as saved (server and login, never a password).
+        var remote: String
+        var lines: [CachedChatLine] = []
+        /// The newest `kept` lines were read since the app opened.
+        var seeded = false
+        /// Older lines were dropped, or never read: anything older than
+        /// the first line isn't known here.
+        var trimmed = false
+        /// The server answered with Fossil's error row: the login lacks
+        /// Chat (C).
+        var noChat = false
+        /// When the server last answered, so the lines were current then.
+        var currentAt: Date?
+        /// The newest msgid seen, deletion records included.
+        var lastID: Int?
+    }
+
+    private let lock = NSLock()
+    private var entries: [UUID: Entry] = [:]
+    private var open: [UUID: Int] = [:]
+    private var watchChanged: (@Sendable () -> Void)?
+
+    /// Internal for tests; the app uses `shared`.
+    init() {}
+
+    func entry(_ repo: UUID) -> Entry? {
+        lock.lock(); defer { lock.unlock() }
+        return entries[repo]
+    }
+
+    /// The repositories an open app is using.
+    var watched: Set<UUID> {
+        lock.lock(); defer { lock.unlock() }
+        return Set(open.keys)
+    }
+
+    /// ForegroundSync's wake loop, told when `watched` changes.
+    func onWatchChange(_ handler: (@Sendable () -> Void)?) {
+        lock.lock(); watchChanged = handler; lock.unlock()
+    }
+
+    /// An app opened on `repo`: follow it from now on, and seed its lines.
+    func appOpened(_ repo: Repo) async {
+        lock.lock()
+        open[repo.id, default: 0] += 1
+        let first = open[repo.id] == 1
+        let handler = watchChanged
+        lock.unlock()
+        if first { handler?() }
+        await seed(repo)
+    }
+
+    func appClosed(_ repo: UUID) {
+        lock.lock()
+        let left = (open[repo] ?? 1) - 1
+        open[repo] = left > 0 ? left : nil
+        let handler = watchChanged
+        lock.unlock()
+        if left <= 0 { handler?() }
+    }
+
+    /// Reads the newest `kept` lines at once (`/chat-poll?name=-N`).
+    /// Offline or without a saved login it leaves the repository unseeded.
+    func seed(_ repo: Repo) async {
+        guard let remote = repo.remoteURL, let password = CredentialStore.password(for: repo.id),
+              let session = RemoteSession(remoteURL: remote, password: password),
+              let data = try? await session.longPoll(
+                  "chat-poll",
+                  query: [URLQueryItem(name: "name", value: String(-Self.kept)),
+                          URLQueryItem(name: "raw", value: "1")],
+                  referer: "chat", timeout: 20),
+              let answer = ChatPollAnswer.parse(data) else { return }
+        record(answer, repo: repo.id, remote: remote, seed: true)
+    }
+
+    /// Takes one /chat-poll answer for `repo` read through `remote`.
+    func record(_ answer: ChatPollAnswer, repo: UUID, remote: String, seed: Bool = false, at now: Date = Date()) {
+        lock.lock(); defer { lock.unlock() }
+        var entry = entries[repo].flatMap { $0.remote == remote ? $0 : nil } ?? Entry(remote: remote)
+        entry.currentAt = now
+        entry.noChat = answer.isError
+        guard !answer.isError else { entries[repo] = entry; return }
+        let gone = Set(answer.deleted)
+        var byID = Dictionary(entry.lines.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        for line in answer.raw { byID[line.id] = line }
+        for id in gone { byID[id] = nil }
+        var lines = byID.values.sorted { $0.id < $1.id }
+        if seed {
+            entry.seeded = true
+            // Fewer than asked for means the server has no older lines.
+            entry.trimmed = answer.rows >= Self.kept
+        } else if !entry.seeded {
+            entry.trimmed = true
+        }
+        if lines.count > Self.kept {
+            lines.removeFirst(lines.count - Self.kept)
+            entry.trimmed = true
+        }
+        entry.lines = lines
+        if let id = answer.lastID { entry.lastID = max(entry.lastID ?? id, id) }
+        entries[repo] = entry
+    }
+
+    /// Where RemoteWake should start following `repo` through `remote`:
+    /// after the newest line already here, so nothing between is missed.
+    func lastID(_ repo: UUID, remote: String) -> Int? {
+        lock.lock(); defer { lock.unlock() }
+        guard let entry = entries[repo], entry.remote == remote else { return nil }
+        return entry.lastID
+    }
+}
+
 /// Keeps one `/chat-poll` request waiting per repository and calls `onWake`
 /// when the server records something new, so the foreground sync happens
 /// within seconds instead of at the next Automatic Sync interval. It only
@@ -144,7 +297,7 @@ enum RemoteWake {
         // table has one: a starting point without the whole history. That
         // answer is old news and wakes nothing; only when the table was
         // empty does it wait, and then its row is new.
-        var last = -1
+        var last = ChatCache.shared.lastID(repo.id, remote: remote) ?? -1
         var errorAnswers = 0
         var failures = 0
         var lastWake = Date.distantPast
@@ -160,6 +313,7 @@ enum RemoteWake {
                     timeout: requestTimeout)
                 guard let answer = ChatPollAnswer.parse(data) else { throw RemoteSession.RemoteError.badResponse }
                 failures = 0
+                ChatCache.shared.record(answer, repo: repo.id, remote: remote)
                 if answer.isError {
                     // Once for an expired cookie; twice means the login
                     // lacks C, which no retry will change.
@@ -268,13 +422,30 @@ final class ForegroundSync {
     }
 
     /// One RemoteWake per repo with a remote while Automatic Sync is
-    /// allowed. The set of repos and the settings are read again every
-    /// minute.
+    /// allowed, and for the repository of an open app whatever the setting
+    /// (ChatCache: its chat_read answers from what this follows). The set
+    /// of repos and the settings are read again every minute, and at once
+    /// when an app opens or closes.
     private static func runWakes(store: RepoStore) async {
         var following: [UUID: Task<Void, Never>] = [:]
-        defer { following.values.forEach { $0.cancel() } }
+        let (changes, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        ChatCache.shared.onWatchChange { continuation.yield() }
+        let ticker = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                continuation.yield()
+            }
+        }
+        defer {
+            following.values.forEach { $0.cancel() }
+            ticker.cancel()
+            ChatCache.shared.onWatchChange(nil)
+            continuation.finish()
+        }
+        var iterator = changes.makeAsyncIterator()
         while !Task.isCancelled {
-            let wanted = allowed ? store.repos.filter { $0.remoteURL != nil } : []
+            let watched = ChatCache.shared.watched
+            let wanted = store.repos.filter { $0.remoteURL != nil && (allowed || watched.contains($0.id)) }
             let wantedIDs = Set(wanted.map(\.id))
             for (id, task) in following where !wantedIDs.contains(id) {
                 task.cancel()
@@ -284,7 +455,7 @@ final class ForegroundSync {
                 let id = repo.id
                 following[id] = Task { await RemoteWake.follow(repo) { await wakeSync(id, store: store) } }
             }
-            try? await Task.sleep(for: .seconds(60))
+            if await iterator.next() == nil { return }
         }
     }
 
