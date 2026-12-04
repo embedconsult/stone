@@ -382,7 +382,11 @@ enum RemoteWake {
         if ChatCache.shared.watched.contains(repo.id), ChatCache.shared.lastID(repo.id, remote: remote) == nil {
             await ChatCache.shared.seed(repo)
         }
-        var last = ChatCache.shared.lastID(repo.id, remote: remote) ?? -1
+        // A view loaded from an empty chat has no row to start after:
+        // 0 asks for every row, so none that lands before the first
+        // request is missed.
+        let loadedEmpty = ChatCache.shared.entry(repo.id).map { $0.remote == remote && $0.seeded } ?? false
+        var last = ChatCache.shared.lastID(repo.id, remote: remote) ?? (loadedEmpty ? 0 : -1)
         var errorAnswers = 0
         var failures = 0
         var lastWake = Date.distantPast
@@ -528,17 +532,25 @@ final class ForegroundSync {
             private var ids: Set<UUID> = []
             func add(_ id: UUID) { lock.lock(); ids.insert(id); lock.unlock() }
             func take(_ id: UUID) -> Bool { lock.lock(); defer { lock.unlock() }; return ids.remove(id) != nil }
+            /// An app opened or closed since the loop last looked; kept
+            /// apart from the stream, whose one-slot buffer a tick can
+            /// overwrite.
+            private var appChanged = true
+            func markApp() { lock.lock(); appChanged = true; lock.unlock() }
+            func takeApp() -> Bool { lock.lock(); defer { lock.unlock() }; let was = appChanged; appChanged = false; return was }
         }
         let ended = Ended()
         var following: [UUID: (remote: String, task: Task<Void, Never>)] = [:]
-        // true: an app opened or closed; false: the minute's tick.
-        let (changes, continuation) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let (changes, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let token = UUID()
-        ChatCache.shared.onWatchChange(token) { continuation.yield(true) }
+        ChatCache.shared.onWatchChange(token) {
+            ended.markApp()
+            continuation.yield()
+        }
         let ticker = Task {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(60))
-                continuation.yield(false)
+                continuation.yield()
             }
         }
         defer {
@@ -548,8 +560,8 @@ final class ForegroundSync {
             continuation.finish()
         }
         var iterator = changes.makeAsyncIterator()
-        var appChanged = true
         while !Task.isCancelled {
+            let appChanged = ended.takeApp()
             let watched = ChatCache.shared.watched
             let wanted = store.repos.filter { $0.remoteURL != nil && (allowed || watched.contains($0.id)) }
             // A repo whose remote changed is followed again through the new
@@ -570,8 +582,7 @@ final class ForegroundSync {
                     if !Task.isCancelled { ended.add(id) }
                 })
             }
-            guard let next = await iterator.next() else { return }
-            appChanged = next
+            if await iterator.next() == nil { return }
         }
     }
 
