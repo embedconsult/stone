@@ -312,6 +312,7 @@ struct VerifyView: View {
         session.auto.append(await hostV1Writes())
         session.auto.append(await serverConfirmsArtifacts())
         session.auto.append(ocxMessagesAgree())
+        session.auto.append(await chatReadAnswers())
         session.auto.append(contentsOf: await appsRun())
         session.auto.append(contentsOf: await syncsShowTruth())
 
@@ -449,6 +450,102 @@ struct VerifyView: View {
             outcome.passed = false
             outcome.detail = "\(repo.name): \(error.localizedDescription)"
         }
+        return outcome
+    }
+
+    /// ocx_host_v1 fossil chat_read (ollama docs/wasm-host.md#chat_read at
+    /// c6dd160581): requests outside its terms are invalid; with no server
+    /// it is unavailable; the cache keeps lines as written without
+    /// deleted lines, deletion notices or attachments, discards answers
+    /// for an old binding, drops its view on Fossil's error row, pages
+    /// newest first with history_truncated per the contract; and the first
+    /// repository with a server and saved password answers with all three
+    /// fields or, for a login without Chat (C), denied.
+    private func chatReadAnswers() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "An app's chat_read answers from the phone's chat view, checked with the server each time")
+        func code(_ r: [String: Any]) -> String? { (r["error"] as? [String: Any])?["code"] as? String }
+        let local = PluginHost.Place(name: "chat-check", path: "/nonexistent.fossil", login: "stone", code: "")
+        let host = PluginHost.Context(home: local, others: [])
+        let bad: [[String: Any]] = [
+            [:], ["n": 0], ["n": 501], ["n": -5], ["n": 1.5], ["n": true], ["n": "5"], ["n": 5.0],
+            ["n": 5, "before": 0], ["n": 5, "before": -1], ["n": 5, "before": "9"], ["n": 5, "before": 2.5],
+            ["n": 5, "extra": 1], ["n": 5, "repository": ""],
+        ]
+        let wrong = bad.filter { code(HostV1.fossil($0.merging(["operation": "chat_read"]) { a, _ in a }, host)) != "invalid" }
+        let offline = code(HostV1.fossil(["operation": "chat_read", "n": 5], host)) == "unavailable"
+
+        // The cache, on its own instance.
+        let cache = ChatCache()
+        let id = UUID()
+        let remote = "https://run@example.org/repo"
+        func answer(_ json: String) -> ChatPollAnswer { ChatPollAnswer.parse(Data(json.utf8))! }
+        cache.bind(id, remote: remote, code: "abc")
+        let g1 = cache.generation(id) ?? -1
+        cache.record(answer(#"{"msgs":[{"msgid":10,"mtime":"2026-12-03T01:00:00Z","xfrom":"run","xmsg":"Reading b.cr","fsize":0},{"msgid":11,"mtime":"2026-12-03T01:00:01Z","xfrom":"run","xmsg":"","fsize":3,"fname":"x.txt","fmime":"text/plain"},{"msgid":12,"mtime":"2026-12-03T01:00:02Z","xfrom":"run","xmsg":"  Editing a.cr\n","fsize":0}]}"#),
+                     repo: id, remote: remote, generation: g1, seed: true)
+        cache.record(answer(#"{"msgs":[{"msgid":14,"mtime":"2026-12-03T01:00:04Z","xfrom":"run","xmsg":"","fsize":0,"mdel":10},{"msgid":15,"mtime":"2026-12-03T01:00:05Z","xfrom":"run","xmsg":"Done","fsize":0}]}"#),
+                     repo: id, remote: remote, generation: g1)
+        let entry = cache.entry(id)
+        let ids = entry?.lines.map(\.id) ?? []
+        let asWritten = entry?.lines.first?.text == "  Editing a.cr\n"
+        let complete = entry.map { ChatCache.page($0, n: 5, before: nil) }
+        let paged = entry.map { ChatCache.page($0, n: 1, before: 15) }
+        var trimmedEntry = entry
+        trimmedEntry?.trimmed = true
+        let short = trimmedEntry.map { ChatCache.page($0, n: 5, before: nil) }
+        let full = trimmedEntry.map { ChatCache.page($0, n: 2, before: nil) }
+        let pages = complete?.lines.map(\.id) == [12, 15] && complete?.truncated == false
+            && paged?.lines.map(\.id) == [12] && paged?.truncated == false
+            && short?.truncated == true && full?.truncated == false
+        let lastID = cache.lastID(id, remote: remote) == 15
+        // A before= page's deletion notice (mdel 0, empty text) is no line,
+        // and a full page of rows means older history may exist.
+        let notice = answer(#"{"msgs":[{"msgid":9,"mtime":"2026-12-03T01:00:00Z","xfrom":"run","xmsg":"","fsize":0,"mdel":0}]}"#).raw.isEmpty
+        // After a revocation an answer sent before it is discarded.
+        cache.invalidate(id)
+        cache.record(answer(#"{"msgs":[{"msgid":16,"mtime":"2026-12-03T01:00:06Z","xfrom":"run","xmsg":"stale","fsize":0}]}"#),
+                     repo: id, remote: remote, generation: g1, seed: true)
+        let revoked = cache.entry(id).map { $0.lines.isEmpty && !$0.seeded } ?? false
+        // A new binding drops the view; an answer for the old one is discarded.
+        let g2 = cache.generation(id) ?? -1
+        cache.bind(id, remote: "https://other@example.org/repo")
+        cache.record(answer(#"{"msgs":[{"msgid":16,"mtime":"2026-12-03T01:00:06Z","xfrom":"run","xmsg":"late","fsize":0}]}"#),
+                     repo: id, remote: remote, generation: g2)
+        let rebound = cache.entry(id).map { $0.lines.isEmpty && !$0.seeded && $0.code == "abc" } ?? false
+        let g3 = cache.generation(id) ?? -1
+        // Fossil's error row drops the view.
+        cache.record(answer(#"{"msgs":[{"msgid":1,"mtime":"2026-12-03T01:00:00Z","xfrom":"a","xmsg":"b","fsize":0}]}"#),
+                     repo: id, remote: "https://other@example.org/repo", generation: g3, seed: true)
+        cache.record(answer(#"{"msgs":[{"isError":true,"xmsg":"no"}]}"#), repo: id, remote: "https://other@example.org/repo", generation: g3)
+        let dropped = cache.entry(id).map { $0.lines.isEmpty && !$0.seeded } ?? false
+        let cacheOK = ids == [12, 15] && asWritten && pages && lastID && notice && revoked && rebound && dropped
+
+        var live = "no repository with a server and a saved password"
+        var liveOK = true
+        if let repo = store.repos.first(where: { !($0.remoteURL ?? "").isEmpty && CredentialStore.password(for: $0.id) != nil }) {
+            let place = PluginHost.place(repo, store)
+            ChatCache.shared.bind(repo.id, remote: place.remote, code: place.code)
+            await ChatCache.shared.seed(repo)
+            let context = PluginHost.Context(home: place, others: [])
+            let started = Date()
+            // On the apps' own queue, as a run calls it: chat_read waits
+            // there for the server's answer.
+            let reply: [String: Any] = await withCheckedContinuation { done in
+                PluginHost.queue.async { done.resume(returning: HostV1.fossil(["operation": "chat_read", "n": 5], context)) }
+            }
+            let seconds = Date().timeIntervalSince(started)
+            if let lines = reply["lines"] as? [[String: Any]] {
+                let order = lines.compactMap { $0["id"] as? Int }
+                liveOK = order == order.sorted() && seconds < 10 && reply["as_of"] is String
+                    && reply["history_truncated"] is Bool && lines.count <= 5
+                live = "\(repo.name): \(lines.count) lines in \(String(format: "%.1f", seconds)) s, as of \(reply["as_of"] ?? "?")"
+            } else {
+                liveOK = code(reply) == "denied"
+                live = "\(repo.name): \(code(reply) ?? "no answer") (\((reply["error"] as? [String: Any])?["message"] ?? ""))"
+            }
+        }
+        outcome.passed = wrong.isEmpty && offline && cacheOK && liveOK
+        outcome.detail = "invalid requests refused \(bad.count - wrong.count) of \(bad.count); no server unavailable \(offline); cache \(cacheOK) (lines \(ids), pages \(pages), notice \(notice), revoked \(revoked), rebind \(rebound), error row \(dropped)); live: \(live)"
         return outcome
     }
 

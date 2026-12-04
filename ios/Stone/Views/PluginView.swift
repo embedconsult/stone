@@ -9,6 +9,9 @@ struct PluginView: View {
     @EnvironmentObject private var store: RepoStore
     @State private var handler: PluginSchemeHandler?
     @State private var problem: String?
+    /// The repository this view told ChatCache about, to tell it again on
+    /// closing.
+    @State private var watching: UUID?
 
     var body: some View {
         Group {
@@ -38,6 +41,19 @@ struct PluginView: View {
             } else {
                 problem = "\(app.name)'s module doesn't match its release.txt."
             }
+        }
+        // While the app is open its repository's chat is followed and its
+        // lines kept, for chat_read (ChatCache).
+        .task {
+            guard let home = PluginHost.context(app, store).home,
+                  let repo = store.repos.first(where: { store.fileURL(for: $0).path == home.path }),
+                  repo.remoteURL != nil else { return }
+            watching = repo.id
+            await ChatCache.shared.appOpened(repo, code: home.code)
+        }
+        .onDisappear {
+            if let watching { ChatCache.shared.appClosed(watching) }
+            watching = nil
         }
     }
 }
