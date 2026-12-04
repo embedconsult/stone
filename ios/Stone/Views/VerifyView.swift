@@ -308,6 +308,7 @@ struct VerifyView: View {
         session.auto.append(await appSqlAnswers())
         session.auto.append(await appReadsPost())
         session.auto.append(failedFetchSaysWhy())
+        session.auto.append(await appFossilAllowed())
         session.auto.append(await hostV1Writes())
         session.auto.append(await serverConfirmsArtifacts())
         session.auto.append(ocxMessagesAgree())
@@ -572,6 +573,54 @@ struct VerifyView: View {
         outcome.detail = "\(status): \(error.isEmpty ? String(decoding: data.prefix(100), as: UTF8.self) : error)"
         return outcome
     }
+    /// Only listed Fossil commands and options reach Fossil from an app
+    /// (PluginHost.refusal): shell, json, other commands, -R, "--", other
+    /// logins and paths outside the app's file are refused; what the
+    /// Console uses passes. Checked on the rule itself, so nothing risky
+    /// runs, plus one call through PluginHost.fossil whose command only
+    /// prints help if a build lets it through.
+    private func appFossilAllowed() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "An app runs only the Fossil commands and options Stone lists")
+        let login = "stone-check"
+        let refused: [[String]] = [
+            ["shell"], ["she"], ["json", "query", "--sql", "DELETE FROM event RETURNING objid"], ["j", "query"],
+            ["ui"], ["server"], ["timeline"], ["uv", "sync"], ["tag", "list"],
+            ["sha3sum", "-R", "/x", "{file}"], ["sql", "-R", "/x"], ["uv", "list", "--"], ["sql", "--chdir", "/"],
+            ["sha3sum", "-U", "someone", "{file}"], ["tag", "add", "--user", "someone", "a", "b"], ["sql", "-args", "f"],
+            ["uv", "add", "/etc/hosts", "--as", "x"], ["sha3sum", "/etc/hosts"], ["uv", "add", "{file}", "--as=x"],
+            ["uv", "list", "--as", "--vfs", "unix-none"], ["uv", "cat", "--as", "--chdir", "/"],
+            ["uv", "add", "{file}", "--as", "--vfs"], ["tag", "add", "--raw", "comment", "abc", "new"],
+            ["tag", "cancel", "--raw", "sym-trunk", "abc"], ["uv", "a", "{file}", "--as", "x"],
+        ]
+        let allowed: [[String]] = [
+            ["sql", "--readonly"], ["sq"], ["test-markdown-render", "--safe", "-"], ["sha3sum", "{file}"],
+            ["uv", "add", "{file}", "--as", "images/x.png"], ["uv", "list"], ["uv", "cat", "images/x.png"],
+            ["tag", "add", "--raw", "console-name", "abc", "name", "--user", login],
+            ["tag", "cancel", "--raw", "console-name", "abc", "-U", login],
+        ]
+        let letThrough = refused.filter { PluginHost.refusal($0, login: login) == nil }
+        let stopped = allowed.filter { PluginHost.refusal($0, login: login) != nil }
+        let place = PluginHost.Place(name: "allowed-check", path: "/nonexistent.fossil", login: login, code: "")
+        let context = PluginHost.Context(home: place, others: [])
+        // sha3sum of "abc" through the host, as the Console names an image.
+        let (through, onGet, sum) = await Task.detached { () -> (String, String, String) in
+            let shell = PluginHost.fossil(["args": ["shell", "--help"]], context)["error"] as? String ?? ""
+            let write = PluginHost.fossil(["args": ["uv", "add", "{file}", "--as", "x"], "file": "YWJj"], context)["error"] as? String ?? ""
+            let hashed = PluginHost.fossil(["args": ["sha3sum", "{file}"], "file": "YWJj"], context)
+            return (shell, write, (hashed["output"] as? String ?? "") + (hashed["error"] as? String ?? ""))
+        }.value
+        let hashOK = sum.hasPrefix("3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532")
+        let endToEnd = through.hasPrefix("Stone doesn't let an app run fossil shell")
+            && onGet.contains("runs only for a POST") && hashOK
+        outcome.passed = letThrough.isEmpty && stopped.isEmpty && endToEnd
+        outcome.detail = "refused \(refused.count - letThrough.count) of \(refused.count)"
+            + (letThrough.isEmpty ? "" : " (let through: \(letThrough.map { $0.joined(separator: " ") }))")
+            + "; allowed \(allowed.count - stopped.count) of \(allowed.count)"
+            + (stopped.isEmpty ? "" : " (stopped: \(stopped.map { $0.joined(separator: " ") }))")
+            + "; through the host: shell refused \(through.hasPrefix("Stone doesn't let an app run fossil shell")), uv add on a GET refused \(onGet.contains("runs only for a POST")), sha3sum \(hashOK ? "right" : "gave \(sum.prefix(80))")"
+        return outcome
+    }
+
     /// The Console's way of reading a post (forum b8f7b45dab, its 500): the
     /// text by Fossil's content() through the app reader, then rendered by
     /// `fossil test-markdown-render --safe -` with the text as input.

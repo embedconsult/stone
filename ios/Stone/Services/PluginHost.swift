@@ -252,6 +252,14 @@ enum PluginHost {
         if let first = args.first, first.hasPrefix("-") {
             return ["status": 1, "output": "", "error": "The command comes first, before any option."]
         }
+        let rule: Allowed
+        switch check(args, login: place.login) {
+        case .failure(let refused): return ["status": 1, "output": "", "error": refused.why]
+        case .success(let allowed): rule = allowed
+        }
+        guard !rule.writes || host.writable else {
+            return ["status": 1, "output": "", "error": "fossil \(args.prefix(2).joined(separator: " ")) writes, so it runs only for a POST from the app's own page."]
+        }
         // Fossil runs `sqlite3` for any unique prefix of it, "sql" included.
         if let first = args.first, first.count >= 2, "sqlite3".hasPrefix(first) {
             return sql(args, input: fields["input"] as? String ?? "", path: place.path)
@@ -281,12 +289,109 @@ enum PluginHost {
             inputFile = url
             args = args.map { $0 == "-" ? url.path : $0 }
         }
-        if let problem = ensureUser(place) {
+        if rule.repository, let problem = ensureUser(place) {
             return ["status": 1, "output": "", "error": problem]
         }
-        let result = FossilEngine.shared.runNow(args + ["-U", place.login, "-R", place.path])
+        let result = FossilEngine.shared.runNow(rule.repository ? args + ["-U", place.login, "-R", place.path] : args)
         return ["status": Int(result.exitCode), "output": result.succeeded ? result.output : "",
                 "error": result.succeeded ? "" : result.output]
+    }
+
+    /// The Fossil commands an app may run, keyed "command" or "command
+    /// subcommand" (exact names), with the options each takes: only what
+    /// apps use (the Console: sql, sha3sum, uv add, tag add/cancel of its
+    /// console-name tag, test-markdown-render). Everything else runs in
+    /// Stone's own process and can harm it: `shell` shuts SQLite down
+    /// (crashing readers on other threads), `json query` runs any
+    /// statement and can write, `ui` and `server` block every Fossil call,
+    /// and global options such as --chdir or --vfs act on all of Stone.
+    /// Options are matched exactly ("-as" and "--as=X" are refused), and
+    /// no argument an app gives may start with "-" unless it is a listed
+    /// option or "-" itself: Fossil reads its global options anywhere,
+    /// before any command sees the value an option was meant to take.
+    struct Allowed {
+        var flags: Set<String> = []
+        var valued: Set<String> = []
+        /// Its other arguments name files: only the app's own "{file}" or
+        /// "-" (its input), never a path in Stone's container, which uv
+        /// add would then sync to the server.
+        var filesOnly = false
+        /// The first plain argument must be this (tag: the Console's own
+        /// tag; any other could rewrite a check-in's comment, author or
+        /// branch, signed as Stone's login).
+        var firstArgument: String?
+        /// It writes, so only a run answering a POST from the app's own
+        /// page may run it (Context.writable), as for ocx_host_v1 writes.
+        var writes = false
+        /// It takes -R and -U (the sum commands take neither and would
+        /// refuse Stone's).
+        var repository = true
+    }
+    static let allowed: [String: Allowed] = [
+        "sql": Allowed(flags: ["--readonly"]),
+        "test-markdown-render": Allowed(flags: ["--safe"], filesOnly: true),
+        "sha3sum": Allowed(filesOnly: true, repository: false),
+        "sha1sum": Allowed(filesOnly: true, repository: false),
+        "uv add": Allowed(valued: ["--as"], filesOnly: true, writes: true),
+        "uv cat": Allowed(),
+        "uv list": Allowed(),
+        "uv ls": Allowed(),
+        "tag add": Allowed(flags: ["--raw"], firstArgument: "console-name", writes: true),
+        "tag cancel": Allowed(flags: ["--raw"], firstArgument: "console-name", writes: true),
+    ]
+
+    /// The rule for an app's Fossil arguments, or why Stone refuses them.
+    /// The command must be listed (any prefix of sqlite3 from two letters
+    /// counts as sql, Stone's reader); -R, "--" and every unlisted option
+    /// are refused anywhere, since Fossil reads an option wherever it
+    /// stands and the first one wins over Stone's own -R and -U; -U and
+    /// --user are taken only with the login Stone signs with anyway.
+    static func check(_ args: [String], login: String) -> Result<Allowed, AppRefusal> {
+        func no(_ why: String) -> Result<Allowed, AppRefusal> { .failure(AppRefusal(why: why)) }
+        guard let first = args.first else { return no("Name a Fossil command.") }
+        let command = first.count >= 2 && "sqlite3".hasPrefix(first) ? "sql" : first
+        var rest = args.dropFirst().makeIterator()
+        var key = command
+        if allowed[command] == nil, ["uv", "tag"].contains(command), let sub = rest.next() {
+            key = "\(command) \(sub)"
+        }
+        guard let rule = allowed[key] else { return no("Stone doesn't let an app run fossil \(key).") }
+        var plain: [String] = []
+        while let arg = rest.next() {
+            if arg == "-" || arg == "{file}" { plain.append(arg); continue }
+            guard arg.hasPrefix("-") else {
+                if rule.filesOnly { return no("fossil \(key) takes only the app's {file} or - as a file.") }
+                plain.append(arg)
+                continue
+            }
+            if rule.flags.contains(arg) { continue }
+            if rule.valued.contains(arg) {
+                guard let value = rest.next(), !value.hasPrefix("-") else {
+                    return no("\(arg) needs a value that doesn't start with -.")
+                }
+                continue
+            }
+            if arg == "-U" || arg == "--user" {
+                guard rest.next() == login else {
+                    return no("Stone signs an app's Fossil commands as \(login); \(arg) can't name another login.")
+                }
+                continue
+            }
+            return no("Stone doesn't let an app pass \(arg) to fossil \(key).")
+        }
+        if let wanted = rule.firstArgument, plain.first != wanted {
+            return no("fossil \(key) takes only the \(wanted) tag.")
+        }
+        return .success(rule)
+    }
+
+    /// Why Stone refused an app's Fossil arguments.
+    struct AppRefusal: Error { let why: String }
+
+    /// Why Stone refuses an app's Fossil arguments, or nil to run them.
+    static func refusal(_ args: [String], login: String) -> String? {
+        if case .failure(let refused) = check(args, login: login) { return refused.why }
+        return nil
     }
 
     /// An app's `fossil sql`, answered by Stone's read-only reader
