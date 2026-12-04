@@ -312,6 +312,7 @@ struct VerifyView: View {
         session.auto.append(await hostV1Writes())
         session.auto.append(await serverConfirmsArtifacts())
         session.auto.append(ocxMessagesAgree())
+        session.auto.append(await chatReadAnswers())
         session.auto.append(contentsOf: await appsRun())
         session.auto.append(contentsOf: await syncsShowTruth())
 
@@ -449,6 +450,51 @@ struct VerifyView: View {
             outcome.passed = false
             outcome.detail = "\(repo.name): \(error.localizedDescription)"
         }
+        return outcome
+    }
+
+    /// ocx_host_v1 fossil chat_read (stone forum ff54bb8fbb): requests
+    /// outside its terms are invalid; with no server it is unavailable;
+    /// Fossil's answers become lines oldest first, as written, without
+    /// deleted rows, and its error row is denied; and the first repository
+    /// with a server and saved password answers with lines or, for a login
+    /// without Chat (C), denied.
+    private func chatReadAnswers() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "An app's chat_read checks its request, reads chat lines oldest first, and never waits")
+        func code(_ r: [String: Any]) -> String? { (r["error"] as? [String: Any])?["code"] as? String }
+        let local = PluginHost.Place(name: "chat-check", path: "/nonexistent.fossil", login: "stone", code: "")
+        let host = PluginHost.Context(home: local, others: [])
+        let bad: [[String: Any]] = [
+            [:], ["n": 0], ["n": 501], ["n": -5], ["n": 1.5], ["n": true], ["n": "5"],
+            ["n": 5, "before": 0], ["n": 5, "before": -1], ["n": 5, "before": "9"], ["n": 5, "extra": 1],
+        ]
+        let wrong = bad.filter { code(HostV1.fossil($0.merging(["operation": "chat_read"]) { a, _ in a }, host)) != "invalid" }
+        let offline = code(HostV1.fossil(["operation": "chat_read", "n": 5], host)) == "unavailable"
+        let sample = #"{"msgs":[{"msgid":12,"mtime":"2026-12-03T01:00:02Z","xfrom":"run-1","xmsg":"  Editing a.cr\n","mdel":0},{"msgid":10,"mtime":"2026-12-03T01:00:00Z","xfrom":"run-1","xmsg":"Reading b.cr","mdel":0,"fsize":3,"fname":"x.txt"},{"msgid":13,"mtime":"2026-12-03T01:00:03Z","xfrom":"run-1","xmsg":null,"mdel":11}]}"#
+        let parsed = HostV1.chatLines(Data(sample.utf8), server: "s")["lines"] as? [[String: Any]] ?? []
+        let ids = parsed.compactMap { $0["id"] as? Int }
+        let shapeOK = ids == [10, 12] && (parsed.last?["text"] as? String) == "  Editing a.cr\n"
+            && parsed.allSatisfy { Set($0.keys) == ["id", "time", "from", "text"] }
+        let errorRow = code(HostV1.chatLines(Data(#"{"msgs":[{"isError":true,"xmsg":"no"}]}"#.utf8), server: "s")) == "denied"
+        var live = "no repository with a server and a saved password"
+        var liveOK = true
+        if let repo = store.repos.first(where: { !($0.remoteURL ?? "").isEmpty && CredentialStore.password(for: $0.id) != nil }) {
+            let place = PluginHost.place(repo, store)
+            let context = PluginHost.Context(home: place, others: [])
+            let started = Date()
+            let reply = await Task.detached { HostV1.fossil(["operation": "chat_read", "n": 5], context) }.value
+            let seconds = Date().timeIntervalSince(started)
+            if let lines = reply["lines"] as? [[String: Any]] {
+                let order = lines.compactMap { $0["id"] as? Int }
+                liveOK = order == order.sorted() && seconds < 10
+                live = "\(repo.name): \(lines.count) lines in \(String(format: "%.1f", seconds)) s"
+            } else {
+                liveOK = code(reply) == "denied"
+                live = "\(repo.name): \(code(reply) ?? "no answer") (\((reply["error"] as? [String: Any])?["message"] ?? ""))"
+            }
+        }
+        outcome.passed = wrong.isEmpty && offline && shapeOK && errorRow && liveOK
+        outcome.detail = "invalid requests refused \(bad.count - wrong.count) of \(bad.count); no server unavailable \(offline); lines oldest first as written \(shapeOK); error row denied \(errorRow); live: \(live)"
         return outcome
     }
 

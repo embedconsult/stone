@@ -34,6 +34,11 @@ enum PluginHost {
         let code: String
         /// Its server's web address, without credentials; empty with no server.
         var url: String = ""
+        /// The remote as saved (its login, no password) and the
+        /// repository's id for its password, for chat_read. Never given to
+        /// an app.
+        var remote: String = ""
+        var repoID: UUID?
     }
 
     /// What a run's imports may reach: the app's project's repository, if
@@ -134,7 +139,8 @@ enum PluginHost {
         let path = store.fileURL(for: repo).path
         return Place(name: label(remoteURL: repo.remoteURL, fileName: repo.fileName),
                      path: path, login: ConversationStore.login(for: repo), code: projectCode(path),
-                     url: RemoteSiteView.siteURL(repo)?.absoluteString ?? "")
+                     url: RemoteSiteView.siteURL(repo)?.absoluteString ?? "",
+                     remote: repo.remoteURL ?? "", repoID: repo.id)
     }
 
     /// The app's repository is the one place whose project code is exactly
@@ -590,6 +596,7 @@ enum HostV1 {
         switch operation {
         case "markdown": allowed = ["operation", "repository", "text"]
         case "forum_post": allowed = ["operation", "repository", "text", "to", "title"]
+        case "chat_read": allowed = ["operation", "repository", "n", "before"]
         case "artifact", "wiki_attach", "conversation_name", "image_store":
             return error("unavailable", "Stone doesn't offer the fossil operation \(operation) yet")
         default: return error("invalid", "no fossil operation \(operation)")
@@ -618,6 +625,7 @@ enum HostV1 {
             guard let home = host.home else { return error("not_found", "This app's repository isn't on this phone.") }
             place = home
         }
+        if operation == "chat_read" { return chatRead(n: fields["n"], before: fields["before"], place) }
         guard let text = fields["text"] as? String else { return error("invalid", "\(operation) needs text") }
         guard text.utf8.count <= textLimit else { return error("limit", "the text is over 1 MiB") }
         switch operation {
@@ -638,6 +646,86 @@ enum HostV1 {
 
     static func isHash(_ s: String) -> Bool {
         (s.count == 40 || s.count == 64) && s.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+    }
+
+    /// A JSON whole number (not a Bool, not a fraction), or nil.
+    static func wholeNumber(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        let double = number.doubleValue
+        guard double == double.rounded(), abs(double) < 1e15 else { return nil }
+        return Int(double)
+    }
+
+    /// chat_read: up to `n` lines of the repository's chat on its server,
+    /// read as the bound login through Fossil's /chat-poll, oldest first
+    /// (agreed with OCX and the Console, ollama forum e8826be4d8, on Stone's
+    /// five terms, stone forum ff54bb8fbb). It never waits for new lines:
+    /// without `before` it asks for the newest n (name=-n, answered at
+    /// once; name=N would hang until something new arrives). n is 1 to 500:
+    /// Fossil reads 0 as its chat-initial-history and a negative n as every
+    /// older line. Text is as written (raw=1); deleted lines and
+    /// attachments are left out. Chat isn't synced, so offline, with no
+    /// saved login or with no answer within 10 s it is unavailable; a login
+    /// without Chat (C) gets Fossil's error row, which is denied.
+    static func chatRead(n given: Any?, before: Any?, _ place: PluginHost.Place) -> [String: Any] {
+        guard let n = wholeNumber(given), (1...500).contains(n) else {
+            return error("invalid", "chat_read needs n, a whole number from 1 to 500")
+        }
+        var query = [URLQueryItem(name: "raw", value: "1")]
+        if let before {
+            guard let id = wholeNumber(before), id > 0 else { return error("invalid", "before must be a positive whole number") }
+            query += [URLQueryItem(name: "before", value: String(id)), URLQueryItem(name: "n", value: String(n))]
+        } else {
+            query.append(URLQueryItem(name: "name", value: String(-n)))
+        }
+        guard !place.remote.isEmpty, let id = place.repoID, let password = CredentialStore.password(for: id),
+              let session = RemoteSession(remoteURL: place.remote, password: password) else {
+            return error("unavailable", "\(place.name) has no server and saved login on this phone to read its chat")
+        }
+        final class Answer: @unchecked Sendable {
+            let lock = NSLock()
+            var value: [String: Any]?
+            func set(_ v: [String: Any]) { lock.lock(); value = v; lock.unlock() }
+            var get: [String: Any]? { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let answer = Answer()
+        let done = DispatchSemaphore(value: 0)
+        let name = place.name
+        let task = Task {
+            defer { done.signal() }
+            do {
+                let data = try await session.longPoll("chat-poll", query: query, referer: "chat", timeout: 10)
+                answer.set(chatLines(data, server: name))
+            } catch RemoteSession.RemoteError.notAuthenticated {
+                answer.set(error("denied", "\(name)'s server refused this login"))
+            } catch {
+                answer.set(error("unavailable", "Stone couldn't read \(name)'s chat: \(error.localizedDescription)"))
+            }
+        }
+        if done.wait(timeout: .now() + 10) == .timedOut {
+            task.cancel()
+            return error("unavailable", "\(name)'s server didn't answer within 10 s")
+        }
+        return answer.get ?? error("failed", "Stone lost the server's answer")
+    }
+
+    /// chat_read's reply from a /chat-poll answer: {"lines": [{id, time,
+    /// from, text}]}, oldest first.
+    static func chatLines(_ data: Data, server: String) -> [String: Any] {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let msgs = object["msgs"] as? [[String: Any]] else {
+            return error("unavailable", "\(server)'s server didn't answer with chat lines")
+        }
+        if msgs.contains(where: { ($0["isError"] as? Bool) == true }) {
+            return error("denied", "this login may not read \(server)'s chat (it needs Chat, C)")
+        }
+        let lines: [(Int, [String: Any])] = msgs.compactMap { msg in
+            guard let id = wholeNumber(msg["msgid"]), (wholeNumber(msg["mdel"]) ?? 0) == 0,
+                  let from = msg["xfrom"] as? String, let text = msg["xmsg"] as? String,
+                  let time = msg["mtime"] as? String else { return nil }
+            return (id, ["id": id, "time": time, "from": from, "text": text])
+        }
+        return ["lines": lines.sorted { $0.0 < $1.0 }.map { $0.1 }]
     }
 
     /// One line of text: no control characters (CR and LF included, which
