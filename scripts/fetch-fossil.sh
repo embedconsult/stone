@@ -28,7 +28,8 @@ mkdir -p "${VENDOR_DIR}"
 
 if [[ ! -f "${TARBALL}" ]]; then
   echo "Downloading Fossil ${FOSSIL_VERSION} source..."
-  curl -fsSL --max-time 120 --retry 3 --retry-delay 5 -o "${TARBALL}" "${URL}"
+  curl -fsSL --max-time 120 --retry 3 --retry-delay 5 -o "${TARBALL}" "${URL}" \
+    || { rc=$?; echo "$(basename "$0"): curl exit ${rc} downloading ${URL}" >&2; exit "${rc}"; }
 fi
 
 echo "Extracting into ${SRC_DIR}..."
