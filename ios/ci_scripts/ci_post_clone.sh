@@ -1,5 +1,6 @@
 #!/bin/sh
-set -e
+# -x prints each step, so a failure names the script that failed.
+set -ex
 cd "$CI_PRIMARY_REPOSITORY_PATH"
 scripts/fetch-fossil.sh
 scripts/gen-fossil-sources.sh

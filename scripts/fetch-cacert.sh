@@ -16,5 +16,6 @@ URL="https://curl.se/ca/cacert-${CACERT_DATE}.pem"
 
 mkdir -p "${VENDOR_DIR}"
 echo "Downloading Mozilla CA bundle (${CACERT_DATE})..."
-curl -fsSL --max-time 120 --retry 3 --retry-delay 5 -o "${OUT}" "${URL}"
+curl -fsSL --max-time 120 --retry 3 --retry-delay 5 -o "${OUT}" "${URL}" \
+  || { rc=$?; echo "$(basename "$0"): curl exit ${rc} downloading ${URL}" >&2; exit "${rc}"; }
 echo "Done. CA bundle at: ${OUT}"
