@@ -108,14 +108,27 @@ enum VerifyReport {
 
     /// Every outcome on its own line, capped so a tag stays small.
     static func details(auto: [VerifyOutcome], hand: [VerifyOutcome]) -> String {
-        func line(_ o: VerifyOutcome) -> String {
+        // One line each: a detail's own line breaks become spaces, so no
+        // detail can start a line that reads as a pass.
+        func line(_ o: VerifyOutcome, cap: Int = .max) -> String {
             let mark = o.passed == true ? "pass" : o.passed == false ? "FAIL" : "not checked"
-            return "- \(mark): \(o.name)" + (o.detail.isEmpty ? "" : " (\(o.detail))")
+            let detail = String(o.detail.split(whereSeparator: \.isNewline).joined(separator: " ").prefix(cap))
+            return "- \(mark): \(o.name)" + (detail.isEmpty ? "" : " (\(detail))")
         }
-        // Hand checks first: a later run reads their passes back from this
-        // tag (VerifyList.pending), so the cap must never cut them.
-        let text = (hand.map(line) + auto.map(line)).joined(separator: "\n")
-        return text.count > 4_000 ? String(text.prefix(4_000)) + "\n…" : text
+        // Hand checks are always kept whole: a later run reads their passes
+        // back from this tag (VerifyList.pending). Failed automatic checks
+        // are always kept too, each detail capped, so the cap never hides a
+        // failure (build 698b3516dcae's one failure fell past it). The
+        // passes fill what is left of the 4,000 characters, whole lines only.
+        var lines = hand.map { line($0) } + auto.filter { $0.passed == false }.map { line($0, cap: 300) }
+        var size = lines.reduce(0) { $0 + $1.count + 1 }
+        for o in auto where o.passed != false {
+            let next = line(o)
+            if size + next.count + 1 > 4_000 { lines.append("…"); break }
+            lines.append(next)
+            size += next.count + 1
+        }
+        return lines.joined(separator: "\n")
     }
 }
 
@@ -992,7 +1005,13 @@ struct VerifyView: View {
         if let thread = list?.reportThread,
            let (repo, path, full) = await clone(containingThread: thread) {
             let id = ConversationID(repoID: repo.id, kind: .thread, key: full)
-            let body = "Verify This Build, build \(buildLabel): **\(verdict)**, \(summary)."
+            var body = "Verify This Build, build \(buildLabel): **\(verdict)**, \(summary)."
+            // Each failed automatic check by name and detail, so the post
+            // alone says what failed.
+            let failed = session.auto.filter { $0.passed == false }
+            if !failed.isEmpty {
+                body += "\n\n" + VerifyReport.details(auto: failed, hand: [])
+            }
             if let latest = await ConversationStore.shared.posts(for: id, fossilPath: path)?.posts.last {
                 do {
                     try await ConversationWriter.reply(in: id, to: nil, latest: latest,
