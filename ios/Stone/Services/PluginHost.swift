@@ -34,6 +34,11 @@ enum PluginHost {
         let code: String
         /// Its server's web address, without credentials; empty with no server.
         var url: String = ""
+        /// The remote as saved (server, mount and login; no password) and
+        /// the repository's id for its password and chat view, for
+        /// chat_read. Never given to an app.
+        var remote: String = ""
+        var repoID: UUID?
     }
 
     /// What a run's imports may reach: the app's project's repository, if
@@ -134,7 +139,8 @@ enum PluginHost {
         let path = store.fileURL(for: repo).path
         return Place(name: label(remoteURL: repo.remoteURL, fileName: repo.fileName),
                      path: path, login: ConversationStore.login(for: repo), code: projectCode(path),
-                     url: RemoteSiteView.siteURL(repo)?.absoluteString ?? "")
+                     url: RemoteSiteView.siteURL(repo)?.absoluteString ?? "",
+                     remote: repo.remoteURL ?? "", repoID: repo.id)
     }
 
     /// The app's repository is the one place whose project code is exactly
@@ -590,6 +596,7 @@ enum HostV1 {
         switch operation {
         case "markdown": allowed = ["operation", "repository", "text"]
         case "forum_post": allowed = ["operation", "repository", "text", "to", "title"]
+        case "chat_read": allowed = ["operation", "repository", "n", "before"]
         case "artifact", "wiki_attach", "conversation_name", "image_store":
             return error("unavailable", "Stone doesn't offer the fossil operation \(operation) yet")
         default: return error("invalid", "no fossil operation \(operation)")
@@ -618,6 +625,7 @@ enum HostV1 {
             guard let home = host.home else { return error("not_found", "This app's repository isn't on this phone.") }
             place = home
         }
+        if operation == "chat_read" { return chatRead(n: fields["n"], before: fields["before"], place) }
         guard let text = fields["text"] as? String else { return error("invalid", "\(operation) needs text") }
         guard text.utf8.count <= textLimit else { return error("limit", "the text is over 1 MiB") }
         switch operation {
@@ -638,6 +646,96 @@ enum HostV1 {
 
     static func isHash(_ s: String) -> Bool {
         (s.count == 40 || s.count == 64) && s.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+    }
+
+    /// A JSON integer (not a Bool or a number written with a fraction or
+    /// exponent) that fits a signed 64-bit value, or nil.
+    static func jsonInteger(_ value: Any?) -> Int64? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              !CFNumberIsFloatType(number as CFNumber),
+              number.stringValue == String(number.int64Value) else { return nil }
+        return number.int64Value
+    }
+
+    /// RFC 3339 UTC to the second, as chat_read's `as_of`.
+    static func rfc3339(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        return formatter.string(from: date)
+    }
+
+    /// Whether the bound login holds Chat (C) on its server now: Fossil's
+    /// /json/cap as that login. nil when it can't be told: offline, no
+    /// answer, or the server answering for someone else (an expired
+    /// cookie reads as the guest), even after logging in again.
+    static func chatAllowed(_ session: RemoteSession, login: String) async -> Bool? {
+        for attempt in 0..<2 {
+            if attempt > 0 { await session.forgetLogin() }
+            guard let data = try? await session.get("json/cap"),
+                  let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let payload = object["payload"] as? [String: Any],
+                  let flags = payload["permissionFlags"] as? [String: Any] else { return nil }
+            guard (payload["name"] as? String)?.caseInsensitiveCompare(login) == .orderedSame else { continue }
+            return flags["chat"] as? Bool
+        }
+        return nil
+    }
+
+    /// chat_read (ollama docs/wasm-host.md#chat_read at c6dd160581, the
+    /// maintainer's choice B in ocx-console forum 127159f426): up to `n`
+    /// lines from the repository's view in ChatCache, never waiting for
+    /// new lines, a sync or a refresh. Every call first asks the server
+    /// whether the bound login holds Chat now: no cached grant or open
+    /// chat wait counts. A confirmed lack is denied and drops the view;
+    /// no login, no answer within the ten-second limit, or no view loaded
+    /// for this binding (project code, server and login) is unavailable.
+    static func chatRead(n given: Any?, before: Any?, _ place: PluginHost.Place) -> [String: Any] {
+        guard let n = jsonInteger(given), (1...500).contains(n) else {
+            return error("invalid", "chat_read needs n, a whole number from 1 to 500")
+        }
+        var cursor: Int64?
+        if let before {
+            guard let id = jsonInteger(before), id > 0 else { return error("invalid", "before must be a positive whole number") }
+            cursor = id
+        }
+        guard !place.remote.isEmpty, !place.login.isEmpty, let repo = place.repoID,
+              let password = CredentialStore.password(for: repo),
+              let session = RemoteSession(remoteURL: place.remote, password: password) else {
+            return error("unavailable", "\(place.name) has no server and saved login on this phone to read its chat")
+        }
+        final class Answer: @unchecked Sendable {
+            let lock = NSLock()
+            var value: Bool??
+            func set(_ v: Bool?) { lock.lock(); value = .some(v); lock.unlock() }
+            var get: Bool?? { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let answer = Answer()
+        let done = DispatchSemaphore(value: 0)
+        let login = place.login
+        let task = Task {
+            defer { done.signal() }
+            answer.set(await chatAllowed(session, login: login))
+        }
+        if done.wait(timeout: .now() + 10) == .timedOut {
+            task.cancel()
+            return error("unavailable", "\(place.name)'s server didn't answer within 10 s")
+        }
+        switch answer.get {
+        case .some(.some(true)): break
+        case .some(.some(false)):
+            ChatCache.shared.invalidate(repo)
+            return error("denied", "\(login) may not read \(place.name)'s chat (it needs Chat, C)")
+        default:
+            return error("unavailable", "Stone couldn't confirm \(login)'s access to \(place.name)'s chat")
+        }
+        guard let entry = ChatCache.shared.entry(repo), entry.remote == place.remote,
+              entry.code == place.code, entry.seeded, let asOf = entry.currentAt else {
+            return error("unavailable", "\(place.name)'s chat isn't loaded on this phone yet")
+        }
+        let page = ChatCache.page(entry, n: Int(n), before: cursor)
+        return ["lines": page.lines.map { ["id": $0.id, "time": $0.time, "from": $0.from, "text": $0.text] as [String: Any] },
+                "as_of": rfc3339(asOf), "history_truncated": page.truncated]
     }
 
     /// One line of text: no control characters (CR and LF included, which

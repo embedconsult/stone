@@ -45,10 +45,11 @@ struct PluginView: View {
         // While the app is open its repository's chat is followed and its
         // lines kept, for chat_read (ChatCache).
         .task {
-            guard let path = PluginHost.context(app, store).home?.path,
-                  let repo = store.repos.first(where: { store.fileURL(for: $0).path == path }) else { return }
+            guard let home = PluginHost.context(app, store).home,
+                  let repo = store.repos.first(where: { store.fileURL(for: $0).path == home.path }),
+                  repo.remoteURL != nil else { return }
             watching = repo.id
-            await ChatCache.shared.appOpened(repo)
+            await ChatCache.shared.appOpened(repo, code: home.code)
         }
         .onDisappear {
             if let watching { ChatCache.shared.appClosed(watching) }
