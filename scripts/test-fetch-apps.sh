@@ -76,7 +76,7 @@ expect "short check-in" fail \
   "hello stone $code 63b787002e $sum file://$t/app.wasm file://$t/release.txt"
 expect "plain http refused" fail \
   "hello stone $code $checkin $sum http://127.0.0.1:9/app.wasm file://$t/release.txt"
-grep -q 'Protocol "http" disabled' "$t/log" && pass "http refused by protocol, not by a failed connection" || bad "http refused by protocol, not by a failed connection"
+grep -Eq 'Protocol "http" (is )?disabled' "$t/log" && pass "http refused by protocol, not by a failed connection" || bad "http refused by protocol, not by a failed connection"
 expect "a field missing" fail \
   "hello stone $code $checkin $sum file://$t/app.wasm"
 expect "the pin file as committed bundles nothing" ok "# nothing pinned"
