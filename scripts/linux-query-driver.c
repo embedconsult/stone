@@ -125,6 +125,49 @@ int main(int argc, char **argv) {
             "SELECT name FROM sqlite_master WHERE type='table' AND name='ticket'", &out);
         expect_eq_int("bad path: rc is nonzero", rc != 0, 1);
         expect_eq_int("bad path: out_text reset to NULL", out == NULL, 1);
+
+        /* 5b. The same, with the reason (stone_fossil_query_why). */
+        char *why = (char *)0x1;
+        out = (char *)0x1;
+        rc = stone_fossil_query_why(bad_path,
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='ticket'", &out, &why);
+        expect_eq_int("bad path, why: rc is nonzero", rc != 0, 1);
+        expect_eq_int("bad path, why: out_text NULL", out == NULL, 1);
+        expect_eq_int("bad path, why: says Error:", why != NULL && strncmp(why, "Error: ", 7) == 0, 1);
+        printf("      (%s)\n", why ? why : "(null)");
+        free(why);
+    }
+
+    /* 6. An app's query import answers a failed query with its reason, not
+     * as no rows (swk-ai tools/wasm/stone-query-error.md at f1e7a7aa84):
+     * stone_fossil_query_why gives SQLite's message, and nothing on success. */
+    {
+        char *out = (char *)0x1, *why = (char *)0x1;
+        int rc = stone_fossil_query_why(repo_path, "SELECT * FROM no_such_table", &out, &why);
+        expect_eq_int("why, bad query: rc is nonzero", rc != 0, 1);
+        expect_eq_int("why, bad query: out_text NULL", out == NULL, 1);
+        expect_eq_str("why, bad query: the reason", why, "Error: the query: no such table: no_such_table");
+        free(why);
+
+        out = (char *)0x1; why = (char *)0x1;
+        rc = stone_fossil_query_why(repo_path, "  ", &out, &why);
+        expect_eq_int("why, no statement: rc is nonzero", rc != 0, 1);
+        expect_eq_str("why, no statement: the reason", why, "Error: no statement in the query");
+        free(why);
+
+        out = NULL; why = (char *)0x1;
+        rc = stone_fossil_query_why(repo_path, "SELECT 'a', NULL WHERE 0", &out, &why);
+        expect_eq_int("why, no rows: rc", rc, 0);
+        expect_eq_str("why, no rows: rows", out, "");
+        expect_eq_int("why, no rows: no reason", why == NULL, 1);
+        free(out);
+
+        out = NULL; why = (char *)0x1;
+        rc = stone_fossil_query_why(repo_path, "SELECT 'a', NULL, 'c'", &out, &why);
+        expect_eq_int("why, a row: rc", rc, 0);
+        expect_eq_str("why, a row: fields", out, "a\x1F" "\x1F" "c\x1E");
+        expect_eq_int("why, a row: no reason", why == NULL, 1);
+        free(out);
     }
 
     if (failures == 0) {

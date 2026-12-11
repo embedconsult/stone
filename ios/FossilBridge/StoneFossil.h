@@ -126,6 +126,16 @@ void stone_fossil_server_stop(void);
 int stone_fossil_query(const char *repo_path, const char *sql, char **out_text);
 
 /*
+ * stone_fossil_query, saying why it failed: on failure (-1) *why_text gets
+ * a malloc'd "Error: ..." line with SQLite's own message, such as
+ * "Error: the query: no such table: x", for the caller to free(); on
+ * success it is NULL. An app's query import answers with it
+ * ({"error": ...}), so a failed query isn't read as no rows (swk-ai
+ * tools/wasm/stone-query-error.md at f1e7a7aa84).
+ */
+int stone_fossil_query_why(const char *repo_path, const char *sql, char **out_text, char **why_text);
+
+/*
  * An app's `fossil sql`, answered without running Fossil's shell (forum
  * b8f7b45dab: Fossil's sql command aborts the app after about ten runs in
  * process). Runs each statement in `sql` on a read-only connection of its

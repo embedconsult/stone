@@ -858,13 +858,24 @@ extern __thread int stoneLogMuted;
  * landing in it failed at once and read as "nothing here". */
 #define STONE_QUERY_BUSY_MS 2000
 
-static int query_read(const char *repo_path, const char *sql, char **out_text) {
+/* Why a read failed, as "Error: ..." in a malloc'd *why (when why is not
+ * NULL): SQLite's own message, so an app can say what went wrong. */
+static void query_why(char **why, const char *what, sqlite3 *db) {
+    if (why == NULL) return;
+    const char *msg = db ? sqlite3_errmsg(db) : NULL;
+    size_t n = strlen(what) + (msg ? strlen(msg) : 0) + 16;
+    *why = (char *)malloc(n);
+    if (*why) snprintf(*why, n, msg ? "Error: %s: %s" : "Error: %s", what, msg);
+}
+
+static int query_read(const char *repo_path, const char *sql, char **out_text, char **why) {
     sqlite3 *db = NULL;
     /* Read-only + no-mutex, same reasoning as the caller this replaces: this
      * takes no write lock of its own, and waits a bounded time for one the
      * embedded Fossil engine or an in-flight sync is holding. */
     int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX;
     if (sqlite3_open_v2(repo_path, &db, flags, NULL) != SQLITE_OK || db == NULL) {
+        query_why(why, "unable to open the repository", db);
         if (db) sqlite3_close(db);
         return -1;
     }
@@ -872,6 +883,8 @@ static int query_read(const char *repo_path, const char *sql, char **out_text) {
 
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK || stmt == NULL) {
+        if (stmt == NULL && sqlite3_errcode(db) == SQLITE_OK) query_why(why, "no statement in the query", NULL);
+        else query_why(why, "the query", db);
         sqlite3_close(db);
         return -1;
     }
@@ -879,6 +892,7 @@ static int query_read(const char *repo_path, const char *sql, char **out_text) {
     size_t cap = 4096, len = 0;
     char *buf = (char *)malloc(cap);
     if (buf == NULL) {
+        query_why(why, "out of memory", NULL);
         sqlite3_finalize(stmt);
         sqlite3_close(db);
         return -1;
@@ -908,6 +922,8 @@ static int query_read(const char *repo_path, const char *sql, char **out_text) {
         }
     }
 
+    if (failed) query_why(why, "out of memory", NULL);
+    else if (rc != SQLITE_DONE) query_why(why, "the query", db);
     sqlite3_finalize(stmt);
     sqlite3_close(db);
 
@@ -928,7 +944,17 @@ int stone_fossil_query(const char *repo_path, const char *sql, char **out_text) 
      * failing (SQLITE_BUSY "in PRAGMA table_info(ticketchng)", "SQL: COMMIT"
      * on the phone, 2026-11-02). They come back to the caller as -1 instead. */
     stoneLogMuted = 1;
-    int rc = query_read(repo_path, sql, out_text);
+    int rc = query_read(repo_path, sql, out_text, NULL);
+    stoneLogMuted = 0;
+    return rc;
+}
+
+int stone_fossil_query_why(const char *repo_path, const char *sql, char **out_text, char **why_text) {
+    if (why_text != NULL) *why_text = NULL;
+    if (repo_path == NULL || sql == NULL || out_text == NULL) return -1;
+    *out_text = NULL;
+    stoneLogMuted = 1;
+    int rc = query_read(repo_path, sql, out_text, why_text);
     stoneLogMuted = 0;
     return rc;
 }
