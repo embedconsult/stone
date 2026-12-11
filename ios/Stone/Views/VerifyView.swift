@@ -1,5 +1,6 @@
 import SwiftUI
 import UserNotifications
+import WebKit
 
 /// The hand checks, read from the wiki page "Hand checks" in the phone's
 /// copy of the repo the app is built from. It's data, not part of the app:
@@ -322,6 +323,7 @@ struct VerifyView: View {
         session.auto.append(await appReadsPost())
         session.auto.append(failedFetchSaysWhy())
         session.auto.append(binaryPageWhole())
+        session.auto.append(await labWorkerRuns())
         session.auto.append(await hostCacheChecks())
         session.auto.append(await hostV1FetchChecks())
         session.auto.append(await appFossilAllowed())
@@ -699,6 +701,21 @@ struct VerifyView: View {
         outcome.passed = status == 200 && headers["Content-Type"] == "application/wasm"
             && page == wasm && headers["Content-Length"] == String(wasm.count)
         outcome.detail = "\(status), \(page.count) of \(wasm.count) bytes" + (page == wasm ? ", the same" : ", different")
+        return outcome
+    }
+
+    /// What the Lab needs from Stone's own scheme (stone run 92e392368a:
+    /// "does the Lab's in-browser compiler run inside Stone?"). ocx-console's
+    /// lab.html starts a classic Worker from the app's address, and its
+    /// lab-worker.js fetches compiler.wasm beside itself, compiles and runs
+    /// it (WebAssembly.compile, instantiate, and the synchronous Module), and
+    /// uses crypto.getRandomValues. This page does the same with a 41-byte
+    /// add module, in a real web view, through PluginSchemeHandler.
+    private func labWorkerRuns() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "An app's page can start a Worker that fetches and runs wasm, as the Lab does")
+        let said = await LabWorkerProbe.run(seconds: 20)
+        outcome.passed = said == LabWorkerProbe.expected
+        outcome.detail = said
         return outcome
     }
 
@@ -1165,5 +1182,108 @@ struct VerifyView: View {
             if let full = rows.first?.first, !full.isEmpty { return (repo, path, full) }
         }
         return nil
+    }
+}
+
+/// Loads three fixed pages through PluginSchemeHandler in an off-screen web
+/// view and waits for what the page reports (VerifyView.labWorkerRuns).
+/// The page starts a Worker; the worker fetches add.wasm, runs add(2, 3)
+/// through WebAssembly.compile and instantiate and add(1, 4) through the
+/// synchronous Module, draws 16 random bytes, and reports "ok 5 5 16".
+@MainActor
+final class LabWorkerProbe: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+    nonisolated static let expected = "ok 5 5 16"
+    private var view: WKWebView?
+    private var answer: String?
+
+    /// A wasm module exporting add(i32, i32) -> i32 (checked with node:
+    /// WebAssembly.validate is true).
+    static let addWasm: [UInt8] = [
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x07, 0x01, 0x60, 0x02, 0x7F, 0x7F, 0x01, 0x7F,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00,
+        0x0A, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6A, 0x0B,
+    ]
+
+    static let page = """
+        <!doctype html><meta charset="utf-8"><title>Lab worker probe</title><script>
+        const say = t => window.webkit.messageHandlers.probe.postMessage(String(t));
+        window.onerror = m => say("page error: " + m);
+        try {
+          const w = new Worker(new URL("lab/worker.js", location.href).href);
+          w.onmessage = e => say(e.data);
+          w.onerror = e => { say("worker error: " + (e.message || "the worker did not load")); e.preventDefault(); };
+        } catch (e) { say("no Worker: " + e.message); }
+        </script>
+        """
+
+    static let worker = """
+        (async () => {
+          try {
+            const r = await fetch(new URL("add.wasm", self.location.href), {credentials: "same-origin"});
+            if (!r.ok) throw new Error("add.wasm answered HTTP " + r.status);
+            const bytes = await r.arrayBuffer();
+            const m = await WebAssembly.compile(bytes);
+            const a = (await WebAssembly.instantiate(m, {})).exports.add(2, 3);
+            const b = new WebAssembly.Instance(new WebAssembly.Module(bytes), {}).exports.add(1, 4);
+            const n = crypto.getRandomValues(new Uint8Array(16)).length;
+            postMessage("ok " + a + " " + b + " " + n);
+          } catch (e) { postMessage("worker failed: " + ((e && e.message) || e)); }
+        })();
+        """
+
+    /// The CGI output an app would write for each path.
+    static func output(_ path: String) -> WasmRunner.Result {
+        var out: Data
+        if path.hasSuffix("/lab/worker.js") {
+            out = Data("Status: 200 OK\r\nContent-Type: text/javascript; charset=utf-8\r\n\r\n".utf8)
+            out.append(Data(worker.utf8))
+        } else if path.hasSuffix("/lab/add.wasm") {
+            out = Data("Status: 200 OK\r\nContent-Type: application/wasm\r\n\r\n".utf8)
+            out.append(Data(addWasm))
+        } else {
+            out = Data("Status: 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n".utf8)
+            out.append(Data(page.utf8))
+        }
+        return WasmRunner.Result(code: 0, output: "", error: "", bytes: out)
+    }
+
+    /// The page's report, or why there was none within `seconds`.
+    static func run(seconds: Double) async -> String {
+        let probe = LabWorkerProbe()
+        return await probe.load(seconds: seconds)
+    }
+
+    private func load(seconds: Double) async -> String {
+        let handler = PluginSchemeHandler(module: [], context: PluginHost.Context(home: nil, others: []),
+                                          runner: { _, path, _, _, _, _ in LabWorkerProbe.output(path) })
+        let configuration = WKWebViewConfiguration()
+        configuration.setURLSchemeHandler(handler, forURLScheme: PluginSchemeHandler.scheme)
+        configuration.userContentController.add(self, name: "probe")
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: configuration)
+        view.navigationDelegate = self
+        self.view = view
+        view.load(URLRequest(url: PluginSchemeHandler.start))
+        let end = Date().addingTimeInterval(seconds)
+        while answer == nil && Date() < end {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        view.stopLoading()
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "probe")
+        self.view = nil
+        return answer ?? "no answer in \(Int(seconds)) s"
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        if answer == nil { answer = "\(message.body)" }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if answer == nil { answer = "page failed: \(error.localizedDescription)" }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if answer == nil { answer = "page failed to load: \(error.localizedDescription)" }
     }
 }
