@@ -440,7 +440,7 @@ final class RepoStore: ObservableObject {
 
         // What this phone made and hasn't sent, read before the sync: a
         // push empties `unsent` even when the server then refuses it.
-        let held = Self.unsentRids(path)
+        let held = await Task.detached { Self.unsentRids(path) }.value
         // A read-only clone pulls; the Sync button still tries a full sync.
         var verb = repo.readOnly == true && trigger != .syncButton ? "pull" : "sync"
 
