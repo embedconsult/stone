@@ -1208,8 +1208,9 @@ enum JSONScan {
 ///   drop {url} stops an add in flight.
 /// - query {sha3, sql}: Stone's proposed addition (ollama 447ab724bb):
 ///   read-only SQL on a cached SQLite file such as MBTiles ("in general, we
-///   like sqlite as we already have a strong dependency on it"); blobs come
-///   back as text, so ask for hex(tile_data).
+///   like sqlite as we already have a strong dependency on it"); a BLOB
+///   column (tile_data) comes back as padded standard base64, as the host
+///   API gives binary values. MBTiles rows are TMS: row = 2^zoom - 1 - y.
 ///
 /// An app sees the files it holds a reference to, and, by an explicit grant,
 /// another app's (status, read, query and play only). get and drop need the

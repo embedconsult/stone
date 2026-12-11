@@ -869,6 +869,23 @@ static void query_why(char **why, const char *what, sqlite3 *db) {
     if (*why) snprintf(*why, n, msg ? "Error: %s: %s" : "Error: %s", what, msg);
 }
 
+/* Appends n bytes as padded standard base64, as the WASM host API gives
+ * every binary value (ollama docs/wasm-host.md, "Request and reply"). */
+static int query_buf_append_base64(char **b, size_t *l, size_t *c, const unsigned char *p, int n) {
+    static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    char quad[4];
+    for (int k = 0; k < n; k += 3) {
+        unsigned v = (unsigned)p[k] << 16;
+        if (k + 1 < n) v |= (unsigned)p[k + 1] << 8;
+        if (k + 2 < n) v |= p[k + 2];
+        quad[0] = digits[(v >> 18) & 63];
+        quad[1] = digits[(v >> 12) & 63];
+        quad[2] = k + 1 < n ? digits[(v >> 6) & 63] : '=';
+        quad[3] = k + 2 < n ? digits[v & 63] : '=';
+        if (query_buf_append(b, l, c, quad, 4) != 0) return -1;
+    }
+    return 0;
+}
 static int query_read(const char *repo_path, const char *sql, char **out_text, char **why, int app) {
     sqlite3 *db = NULL;
     /* Read-only + no-mutex, same reasoning as the caller this replaces: this
@@ -919,6 +936,16 @@ static int query_read(const char *repo_path, const char *sql, char **out_text, c
             if (i > 0 && query_buf_append(&buf, &len, &cap, "\x1F", 1) != 0) {
                 failed = 1;
                 break;
+            }
+            /* An app's BLOB (an MBTiles tile, a blob's content) comes back as
+             * base64: as text it was cut at its first zero byte. */
+            if (app && sqlite3_column_type(stmt, i) == SQLITE_BLOB) {
+                const unsigned char *bytes = (const unsigned char *)sqlite3_column_blob(stmt, i);
+                if (query_buf_append_base64(&buf, &len, &cap, bytes, sqlite3_column_bytes(stmt, i)) != 0) {
+                    failed = 1;
+                    break;
+                }
+                continue;
             }
             const unsigned char *text = sqlite3_column_text(stmt, i);
             if (text != NULL &&

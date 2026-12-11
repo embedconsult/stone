@@ -127,7 +127,8 @@ int stone_fossil_query(const char *repo_path, const char *sql, char **out_text);
 
 /*
  * stone_fossil_query for an app's SQL: one read-only statement on that
- * file alone (no ATTACH, no VACUUM INTO or other writes), saying why it failed: on failure (-1) *why_text gets
+ * file alone (no ATTACH, no VACUUM INTO or other writes), a BLOB column as
+ * padded standard base64 (wasm-host.md's binary values), saying why it failed: on failure (-1) *why_text gets
  * a malloc'd "Error: ..." line with SQLite's own message, such as
  * "Error: the query: no such table: x", for the caller to free(); on
  * success it is NULL. An app's query import answers with it
