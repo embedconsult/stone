@@ -19,5 +19,5 @@
 # The Console: ocx-console's public wasm release (stone forum a12d40ff97).
 console ocx-console e1698e438fd8fab4b9628b088e73fa4862a487e7 fc6857919c182f2fab172fbff0b203718bdd360c44e214c7c5b0d708cbdd255a 6649e592ab086d3939a640df3bab2d96ebad3bfdef6a8813d32c2de4ad9f7cca https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/fc6857919c18/app.wasm https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/fc6857919c18/release.txt
 
-# Baseball Beagle: the scorer prototype, practice mode (baseball-beagle forum, run fc7cc36155).
-baseball-beagle baseball-beagle 1ac36d7e6c75befd23e722595e397bc1d91abdf6 060a52b38188c4ff36802f02ec64c4f50ce1c64201065b553fd10b2546f05de9 550bd9739b2793219ce490b427a51df113ac248b5e5d7132bd6e6f9f62f69d5a https://ollama.openbeagle.org/baseball-beagle/ext/ocx2-cgi/wasm/baseball-beagle/060a52b38188/app.wasm https://ollama.openbeagle.org/baseball-beagle/ext/ocx2-cgi/wasm/baseball-beagle/060a52b38188/release.txt
+# Baseball Beagle: the scorer, practice mode, asks for full screen (baseball-beagle forum, run fc7cc36155).
+baseball-beagle baseball-beagle 1ac36d7e6c75befd23e722595e397bc1d91abdf6 5908f0e2f60d5fad8c59a22b38a5a943f1014abd 40c0462e9ae05724bf996dc3c9757189773287b8a8a19812e00e36b7599e3559 https://ollama.openbeagle.org/baseball-beagle/ext/ocx2-cgi/wasm/baseball-beagle/5908f0e2f60d/app.wasm https://ollama.openbeagle.org/baseball-beagle/ext/ocx2-cgi/wasm/baseball-beagle/5908f0e2f60d/release.txt
