@@ -126,7 +126,8 @@ void stone_fossil_server_stop(void);
 int stone_fossil_query(const char *repo_path, const char *sql, char **out_text);
 
 /*
- * stone_fossil_query, saying why it failed: on failure (-1) *why_text gets
+ * stone_fossil_query for an app's SQL: one read-only statement on that
+ * file alone (no ATTACH, no VACUUM INTO or other writes), saying why it failed: on failure (-1) *why_text gets
  * a malloc'd "Error: ..." line with SQLite's own message, such as
  * "Error: the query: no such table: x", for the caller to free(); on
  * success it is NULL. An app's query import answers with it
@@ -185,8 +186,8 @@ int stone_fossil_silent_listener(int *out_port);
 /*
  * The SHA3-256 of the file at `path`, as 64 lowercase hex digits and a NUL
  * in out_hex: how the host cache (ocx_host_v1 `cache`) checks a download
- * against the sha3 a media record names before keeping it. Uses Fossil's
- * own SHA3, under the Fossil lock. Returns 0, or -1 if the file can't be
+ * against the sha3 a media record names before keeping it. Its own SHA3
+ * (FIPS 202), so it takes no lock. Returns 0, or -1 if the file can't be
  * read.
  */
 int stone_fossil_sha3_file(const char *path, char out_hex[65]);
