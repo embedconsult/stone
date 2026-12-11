@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import UniformTypeIdentifiers
 
 /// Runs Stone's apps: WebAssembly modules bundled in Stone's own build
 /// (Apps/NAME/app.wasm, with a release.txt naming the project and check-in
@@ -535,9 +536,21 @@ enum PluginHost {
         return reply
     }
 
+    /// Plays url, or, given sha3, the file stone-media put in the host
+    /// cache, when it is there (falling back to url when it isn't). The
+    /// maintainer, Dec 11: "media playback will play data served by
+    /// stone-media." name (the record's name: line) or type (its MIME type)
+    /// gives the cached file the extension AVPlayer needs.
     private static func media(_ fields: [String: Any]) -> [String: Any] {
         let action = fields["action"] as? String ?? "status"
-        let url = (fields["url"] as? String).flatMap(URL.init(string:))
+        let sha3 = (fields["sha3"] as? String)?.lowercased()
+        let cached = action == "play" ? sha3.flatMap {
+            HostCache.playable($0, name: fields["name"] as? String ?? "", type: fields["type"] as? String ?? "")
+        } : nil
+        if action == "play", sha3 != nil, cached == nil, fields["url"] as? String == nil {
+            return HostV1.error("not_cached", "\(sha3 ?? "") isn't in the cache, and no url was given")
+        }
+        let url = cached ?? (fields["url"] as? String).flatMap(URL.init(string:))
         let title = fields["title"] as? String ?? ""
         let now: (state: String, title: String, position: Double, duration: Double) = DispatchQueue.main.sync {
             MainActor.assumeIsolated {
@@ -561,7 +574,9 @@ enum PluginHost {
                         duration: player.duration)
             }
         }
-        return ["state": now.state, "title": now.title, "position": now.position, "duration": now.duration]
+        var reply: [String: Any] = ["state": now.state, "title": now.title, "position": now.position, "duration": now.duration]
+        if action == "play", url != nil { reply["source"] = cached != nil ? "cache" : "url" }
+        return reply
     }
 }
 
@@ -1156,6 +1171,10 @@ enum JSONScan {
 /// - drop {sha3}: stop a download and remove the file.
 ///
 /// Only the cache changes, never a repository, so any page may call it.
+///
+/// Playback: console_host `media` play takes sha3 (with the record's name
+/// or type) and plays the cached file, falling back to url ("media
+/// playback will play data served by stone-media", the maintainer, Dec 11).
 enum HostCache {
     static let readLimit = 1 << 20
 
@@ -1297,6 +1316,26 @@ enum HostCache {
         }
     }
 
+    /// Where the player finds cached files: hard links named sha3.EXT,
+    /// since AVPlayer judges a local file by its extension. A link shares
+    /// the cached file's bytes; drop removes both.
+    static var playDirectory: URL { directory.appendingPathComponent("play", isDirectory: true) }
+
+    /// A playable file URL for the cached sha3, or nil when it isn't cached.
+    static func playable(_ sha3: String, name: String, type: String) -> URL? {
+        guard sha3.count == 64, sha3.allSatisfy({ "0123456789abcdef".contains($0) }), size(sha3) != nil else { return nil }
+        var ext = (name as NSString).pathExtension.lowercased()
+        if ext.isEmpty || !ext.allSatisfy({ $0.isLetter || $0.isNumber }) {
+            ext = UTType(mimeType: type)?.preferredFilenameExtension ?? "mp3"
+        }
+        let link = playDirectory.appendingPathComponent("\(sha3).\(ext)")
+        if !FileManager.default.fileExists(atPath: link.path) {
+            try? FileManager.default.createDirectory(at: playDirectory, withIntermediateDirectories: true)
+            do { try FileManager.default.linkItem(at: file(sha3), to: link) } catch { return nil }
+        }
+        return link
+    }
+
     static func drop(_ sha3: String) -> [String: Any] {
         lock.lock()
         let task = tasks.removeValue(forKey: sha3)
@@ -1304,6 +1343,10 @@ enum HostCache {
         lock.unlock()
         task?.cancel()
         try? FileManager.default.removeItem(at: file(sha3))
+        let links = (try? FileManager.default.contentsOfDirectory(atPath: playDirectory.path)) ?? []
+        for link in links where link.hasPrefix(sha3 + ".") {
+            try? FileManager.default.removeItem(at: playDirectory.appendingPathComponent(link))
+        }
         return ["state": "absent"]
     }
 }

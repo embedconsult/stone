@@ -728,11 +728,16 @@ struct VerifyView: View {
         let text = (read["data"] as? String).flatMap { Data(base64Encoded: $0) }.map { String(decoding: $0, as: UTF8.self) } ?? ""
         let missing = HostCache.answer(["operation": "read", "sha3": bad, "offset": 0, "length": 1])
         let notCached = (missing["error"] as? [String: Any])?["code"] as? String == "not_cached"
+        // What media play uses for a cached file: a link with the extension AVPlayer needs.
+        let link = HostCache.playable(good, name: "episode.mp3", type: "audio/mpeg")
+        let linked = link.map { $0.pathExtension == "mp3" && FileManager.default.contentsEqual(atPath: $0.path, andPath: HostCache.file(good).path) } ?? false
         _ = HostCache.answer(["operation": "drop", "sha3": good])
+        let unlinked = link.map { !FileManager.default.fileExists(atPath: $0.path) } ?? false
         _ = HostCache.answer(["operation": "drop", "sha3": bad])
-        outcome.passed = goodState == "cached" && text == "Stone" && badState == "failed" && notCached
+        outcome.passed = goodState == "cached" && text == "Stone" && badState == "failed" && notCached && linked && unlinked
         outcome.detail = "match: \(goodState), read \"\(text)\"; mismatch: \(badState) \(badMessage.prefix(60))"
             + (notCached ? "" : "; a read of the refused file didn't say not_cached")
+            + (linked ? "; playable as .mp3" : "; no playable link") + (unlinked ? "" : "; drop left the link")
         return outcome
     }
 
