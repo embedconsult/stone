@@ -19,8 +19,8 @@
 # The Console: ocx-console's public wasm release (stone forum a12d40ff97).
 console ocx-console e1698e438fd8fab4b9628b088e73fa4862a487e7 fc6857919c182f2fab172fbff0b203718bdd360c44e214c7c5b0d708cbdd255a 6649e592ab086d3939a640df3bab2d96ebad3bfdef6a8813d32c2de4ad9f7cca https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/fc6857919c18/app.wasm https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/fc6857919c18/release.txt
 
-# Baseball Beagle: the scorer, practice mode, asks for full screen (baseball-beagle forum, run fc7cc36155).
-baseball-beagle baseball-beagle 1ac36d7e6c75befd23e722595e397bc1d91abdf6 5908f0e2f60d5fad8c59a22b38a5a943f1014abd 40c0462e9ae05724bf996dc3c9757189773287b8a8a19812e00e36b7599e3559 https://ollama.openbeagle.org/baseball-beagle/ext/ocx2-cgi/wasm/baseball-beagle/5908f0e2f60d/app.wasm https://ollama.openbeagle.org/baseball-beagle/ext/ocx2-cgi/wasm/baseball-beagle/5908f0e2f60d/release.txt
+# Baseball Beagle: the scorer, practice mode, asks for full screen; rule errors answer, not trap (baseball-beagle forum, run fc7cc36155).
+baseball-beagle baseball-beagle 1ac36d7e6c75befd23e722595e397bc1d91abdf6 9322618b7a510e58d6aeea72b40143a1e8a7a33086ac09c516df5bc7774dc2ce 31f1c2db4dc2a08d79b9cd5fbd66565087bad5c1ba5dcc49a6cc29ae85ae713f https://ollama.openbeagle.org/baseball-beagle/ext/ocx2-cgi/wasm/baseball-beagle/9322618b7a51/app.wasm https://ollama.openbeagle.org/baseball-beagle/ext/ocx2-cgi/wasm/baseball-beagle/9322618b7a51/release.txt
 
 # Airport Game: the first playable build (airport-game, run 3bd88b82); keeps Stone's bars.
 airport-game airport-game 296ff54db3b87d6df8dbae02f2abcd0face45021 013a48148a70476d84fcf0953d21529bbfd6b242b0b2e8e0707c5ed23645a0f9 aba2223a06cd55601aad9884f3d0563ed947c3f803dff3dc6aa24b7794d32672 https://ollama.openbeagle.org/airport-game/ext/ocx2-cgi/wasm/airport-game/013a48148a70/app.wasm https://ollama.openbeagle.org/airport-game/ext/ocx2-cgi/wasm/airport-game/013a48148a70/release.txt
