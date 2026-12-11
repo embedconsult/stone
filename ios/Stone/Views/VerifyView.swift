@@ -709,10 +709,11 @@ struct VerifyView: View {
     /// lab.html starts a classic Worker from the app's address, and its
     /// lab-worker.js fetches compiler.wasm beside itself, compiles and runs
     /// it (WebAssembly.compile, instantiate, and the synchronous Module), and
-    /// uses crypto.getRandomValues. This page does the same with a 41-byte
-    /// add module, in a real web view, through PluginSchemeHandler.
+    /// uses crypto.getRandomValues; its Commit loads book/commit.js with a
+    /// dynamic import(). This page does the same with a 41-byte add module
+    /// and a one-line module, in a real web view, through PluginSchemeHandler.
     private func labWorkerRuns() async -> VerifyOutcome {
-        var outcome = VerifyOutcome(name: "An app's page can start a Worker that fetches and runs wasm, as the Lab does")
+        var outcome = VerifyOutcome(name: "An app's page can start a Worker that fetches and runs wasm, and import a module, as the Lab does")
         let said = await LabWorkerProbe.run(seconds: 20)
         outcome.passed = said == LabWorkerProbe.expected
         outcome.detail = said
@@ -1189,10 +1190,12 @@ struct VerifyView: View {
 /// view and waits for what the page reports (VerifyView.labWorkerRuns).
 /// The page starts a Worker; the worker fetches add.wasm, runs add(2, 3)
 /// through WebAssembly.compile and instantiate and add(1, 4) through the
-/// synchronous Module, draws 16 random bytes, and reports "ok 5 5 16".
+/// synchronous Module, and draws 16 random bytes ("ok 5 5 16"); the page
+/// also imports lab/mod.js with import() ("import 7"). It reports both:
+/// "ok 5 5 16; import 7".
 @MainActor
 final class LabWorkerProbe: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
-    nonisolated static let expected = "ok 5 5 16"
+    nonisolated static let expected = "ok 5 5 16; import 7"
     private var view: WKWebView?
     private var answer: String?
 
@@ -1210,13 +1213,22 @@ final class LabWorkerProbe: NSObject, WKScriptMessageHandler, WKNavigationDelega
         <!doctype html><meta charset="utf-8"><title>Lab worker probe</title><script>
         const say = t => window.webkit.messageHandlers.probe.postMessage(String(t));
         window.onerror = m => say("page error: " + m);
+        const imported = import(new URL("lab/mod.js", location.href).href)
+          .then(m => "import " + m.seven, e => "import failed: " + ((e && e.message) || e));
         try {
           const w = new Worker(new URL("lab/worker.js", location.href).href);
-          w.onmessage = e => say(e.data);
-          w.onerror = e => { say("worker error: " + (e.message || "the worker did not load")); e.preventDefault(); };
-        } catch (e) { say("no Worker: " + e.message); }
+          w.onmessage = async e => say(e.data + "; " + await imported);
+          w.onerror = async e => {
+            e.preventDefault();
+            say("worker error: " + (e.message || "the worker did not load") + "; " + await imported);
+          };
+        } catch (e) { imported.then(t => say("no Worker: " + e.message + "; " + t)); }
         </script>
         """
+
+    /// A module script, as the Lab's Commit loads book/commit.js with a
+    /// dynamic import().
+    static let module = "export const seven = 3 + 4;\n"
 
     static let worker = """
         (async () => {
@@ -1236,7 +1248,10 @@ final class LabWorkerProbe: NSObject, WKScriptMessageHandler, WKNavigationDelega
     /// The CGI output an app would write for each path.
     static func output(_ path: String) -> WasmRunner.Result {
         var out: Data
-        if path.hasSuffix("/lab/worker.js") {
+        if path.hasSuffix("/lab/mod.js") {
+            out = Data("Status: 200 OK\r\nContent-Type: text/javascript; charset=utf-8\r\n\r\n".utf8)
+            out.append(Data(module.utf8))
+        } else if path.hasSuffix("/lab/worker.js") {
             out = Data("Status: 200 OK\r\nContent-Type: text/javascript; charset=utf-8\r\n\r\n".utf8)
             out.append(Data(worker.utf8))
         } else if path.hasSuffix("/lab/add.wasm") {
