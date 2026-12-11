@@ -163,6 +163,12 @@ int main(int argc, char **argv) {
         free(out);
 
         out = NULL; why = (char *)0x1;
+        rc = stone_fossil_query_why(repo_path, "SELECT x'00ff10', x'', x'61', x'6162', 'x'", &out, &why);
+        expect_eq_int("why, blobs: rc", rc, 0);
+        expect_eq_str("why, blobs come back as base64", out, "AP8Q\x1F" "\x1F" "YQ==\x1F" "YWI=\x1F" "x\x1E");
+        free(out);
+
+        out = NULL; why = (char *)0x1;
         rc = stone_fossil_query_why(repo_path, "SELECT 'a', NULL, 'c'", &out, &why);
         expect_eq_int("why, a row: rc", rc, 0);
         expect_eq_str("why, a row: fields", out, "a\x1F" "\x1F" "c\x1E");
