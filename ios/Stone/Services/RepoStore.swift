@@ -536,11 +536,18 @@ final class RepoStore: ObservableObject {
         return annotated
     }
 
-    /// The server's answer to a push from a login without write (Fossil's
-    /// xfer.c "not authorized to write"), as opposed to a local SQLite
-    /// authorizer's "not authorized" (ticket f0c612c027).
+    /// The server's answer to a sync from a login without write, as opposed
+    /// to a local SQLite authorizer's "not authorized" (ticket f0c612c027).
+    /// Fossil's xfer.c says it two ways: "Error: not authorized to write"
+    /// when this clone offers something unsent, and, with nothing to send,
+    /// "Server says: pull only - not authorized to push" on the second and
+    /// later round trips (2.26 hides it on the first). Both, through
+    /// Stone's own Fossil against a read-only login on aarch64-1, Dec 11;
+    /// the second is what Verify's Baseball Beagle and Airport Game rows
+    /// met on build eb54bf5ba0 (stone post 1604e39053).
     nonisolated static func refusedWrite(_ output: String) -> Bool {
         output.range(of: "not authorized to write", options: .caseInsensitive) != nil
+            || output.range(of: "pull only - not authorized to push", options: .caseInsensitive) != nil
     }
 
     /// Fossil's record of artifacts made in this clone and not yet sent

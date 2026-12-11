@@ -76,6 +76,46 @@ final class RepoStoreSyncCredentialTests: XCTestCase {
         XCTAssertNil(RepoStore.detectAuthFailure("Round-trips: 1   Artifacts sent: 3  received: 0\n"))
     }
 
+    // MARK: - refusedWrite (read-only pull)
+
+    /// Verify on build eb54bf5ba0 (stone post 1604e39053): Baseball Beagle
+    /// and Airport Game showed authFailed("the server said this login is
+    /// not authorized to push") instead of being pulled read-only. This is
+    /// Stone's own Fossil (2.26) syncing, with nothing unsent, a clone that
+    /// needs two round trips from a server where the login may only read
+    /// (aarch64-1, Dec 11): exit 0 and this output.
+    func testRefusedWriteRecognizesPullOnlyMessage() {
+        let output = "Server says: pull only - not authorized to push\n"
+            + "Round-trips: 2   Artifacts sent: 0  received: 40\n"
+            + "Sync done, wire bytes sent: 3315  received: 7471  remote: 127.0.0.1\n"
+        XCTAssertTrue(RepoStore.refusedWrite(output))
+        // Without the fallback, this is what Verify showed.
+        XCTAssertEqual(RepoStore.detectAuthFailure(output), "the server said this login is not authorized to push")
+    }
+
+    /// The same login with something unsent on this phone, same check.
+    func testRefusedWriteRecognizesNotAuthorizedToWrite() {
+        XCTAssertTrue(RepoStore.refusedWrite("Error: not authorized to write\n"
+            + "Round-trips: 1   Artifacts sent: 1  received: 0\n"))
+    }
+
+    /// A local SQLite authorizer error and a refused login are not this.
+    func testRefusedWriteIgnoresOtherRefusals() {
+        XCTAssertFalse(RepoStore.refusedWrite(#"SQLITE_AUTH(23): not authorized in "DELETE FROM unsent""#))
+        XCTAssertFalse(RepoStore.refusedWrite("Error: login failed\n"))
+        XCTAssertFalse(RepoStore.refusedWrite("Round-trips: 1   Artifacts sent: 0  received: 3\n"))
+    }
+
+    /// The pull Stone falls back to ends without the message, so the
+    /// repository is shown as pulled, not as refused.
+    func testReadOnlyPullOutputIsSuccess() {
+        let pull = "Round-trips: 1   Artifacts sent: 0  received: 0\n"
+            + "Pull done, wire bytes sent: 308  received: 1444  remote: 127.0.0.1\n"
+        guard case .success(sent: 0, received: 0) = RepoStore.status(forOutput: pull) else {
+            return XCTFail("\(RepoStore.status(forOutput: pull))")
+        }
+    }
+
     // MARK: - detectLocalSQLiteFailure (ticket f0c612c027)
 
     /// The exact bug: this LOCAL SQLite authorizer message contains "not
