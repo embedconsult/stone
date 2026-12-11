@@ -127,10 +127,17 @@ final class PluginSchemeHandler: NSObject, WKURLSchemeHandler, ObservableObject 
     private let module: [UInt8]
     private let context: PluginHost.Context
     private var stopped = Set<ObjectIdentifier>()
+    /// Answers a request in place of the app's module: (method, path,
+    /// query, body, content type, own page) to the module's CGI output.
+    /// Only Verify's checks set it (LabWorkerProbe), so a real web view
+    /// can load fixed pages through this handler's own response path.
+    typealias Runner = @MainActor (String, String, String, Data, String, Bool) async -> WasmRunner.Result
+    private let runner: Runner?
 
-    init(module: [UInt8], context: PluginHost.Context) {
+    init(module: [UInt8], context: PluginHost.Context, runner: Runner? = nil) {
         self.module = module
         self.context = context
+        self.runner = runner
     }
 
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
@@ -169,8 +176,13 @@ final class PluginSchemeHandler: NSObject, WKURLSchemeHandler, ObservableObject 
         Task { @MainActor in
             running += 1
             defer { running -= 1 }
-            let result = await PluginHost.run(module, context, method: method, path: url.path, query: url.query ?? "",
+            let result: WasmRunner.Result
+            if let runner {
+                result = await runner(method, url.path, url.query ?? "", body, type, ownPage)
+            } else {
+                result = await PluginHost.run(module, context, method: method, path: url.path, query: url.query ?? "",
                                               body: body, contentType: type, ownPage: ownPage)
+            }
             guard !stopped.contains(id) else { return }
             let (status, headers, page) = Self.response(result, json: fetched, request: "\(method) \(url.path)")
             if status >= 500 {
