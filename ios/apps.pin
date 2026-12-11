@@ -17,7 +17,7 @@
 #
 # Hello stays in ios/Stone/Apps/hello, in source.
 # The Console: ocx-console's public wasm release (stone forum a12d40ff97).
-console ocx-console e1698e438fd8fab4b9628b088e73fa4862a487e7 b3caa534708648f8a7cb17257f48273e0dd142a6f85eed7cf44e7361d775ec69 7a7c600a956b043621f3a85a12174f47807b8cdebdf891204bf64af89c41c641 https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/b3caa5347086/app.wasm https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/b3caa5347086/release.txt
+console ocx-console e1698e438fd8fab4b9628b088e73fa4862a487e7 fc6857919c182f2fab172fbff0b203718bdd360c44e214c7c5b0d708cbdd255a 6649e592ab086d3939a640df3bab2d96ebad3bfdef6a8813d32c2de4ad9f7cca https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/fc6857919c18/app.wasm https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/fc6857919c18/release.txt
 
 # Baseball Beagle: the scorer prototype, practice mode (baseball-beagle forum, run fc7cc36155).
 baseball-beagle baseball-beagle 1ac36d7e6c75befd23e722595e397bc1d91abdf6 8f8868a7fbeabe03ca53b05d7953c8f39bb2f60f0c018d85ebe8586661b20bf7 20b9602e7ce1334a396dfcb8516587b944f50c8aba498936a2776498c2648e0f https://ollama.openbeagle.org/baseball-beagle/ext/ocx2-cgi/wasm/baseball-beagle/8f8868a7fbea/app.wasm https://ollama.openbeagle.org/baseball-beagle/ext/ocx2-cgi/wasm/baseball-beagle/8f8868a7fbea/release.txt
