@@ -470,7 +470,13 @@ enum PluginHost {
         }
         guard let sql = fields["sql"] as? String else { return ["error": "no sql"] }
         let args = (fields["args"] as? [Any])?.map { "\($0)" } ?? []
-        return ["rows": FossilQuery.rows(place.path, bind(sql, args))]
+        // A failed query answers {"error": msg}, never {"rows": []}, so an
+        // app can tell "nothing there" from "couldn't read" (swk-ai
+        // tools/wasm/stone-query-error.md at f1e7a7aa84).
+        switch FossilQuery.read(place.path, bind(sql, args)) {
+        case .success(let rows): return ["rows": rows]
+        case .failure(let failure): return ["error": failure.message]
+        }
     }
 
     /// The SQL with each "?" outside quotes replaced by the next argument:

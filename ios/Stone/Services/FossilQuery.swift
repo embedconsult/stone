@@ -26,6 +26,34 @@ enum FossilQuery {
         }
     }
 
+    /// As `rows`, but a failure is an error, not "nothing here": `.failure`
+    /// holds the bridge's "Error: ..." line (SQLite's message). For an app's
+    /// query import, which answers it as {"error": ...} (swk-ai
+    /// tools/wasm/stone-query-error.md at f1e7a7aa84).
+    static func read(_ fossilPath: String, _ sql: String) -> Result<[[String]], QueryError> {
+        var outPtr: UnsafeMutablePointer<CChar>?
+        var whyPtr: UnsafeMutablePointer<CChar>?
+        let rc = fossilPath.withCString { pathC in
+            sql.withCString { sqlC in
+                stone_fossil_query_why(pathC, sqlC, &outPtr, &whyPtr)
+            }
+        }
+        defer {
+            if let outPtr { free(outPtr) }
+            if let whyPtr { free(whyPtr) }
+        }
+        guard rc == 0, let outPtr else {
+            return .failure(QueryError(message: whyPtr.map { String(cString: $0) } ?? "Error: the query failed"))
+        }
+        let text = String(cString: outPtr)
+        guard !text.isEmpty else { return .success([]) }
+        return .success(text.split(separator: "\u{1E}").map {
+            $0.split(separator: "\u{1F}", omittingEmptySubsequences: false).map(String.init)
+        })
+    }
+
+    struct QueryError: Error { let message: String }
+
     /// One console card's answer, as JSON text, from `stone_fossil_card`
     /// over `repos`; nil when the definition isn't a card or a repository
     /// can't be read. The meaning is all in the bridge, which Linux checks
