@@ -134,9 +134,26 @@ enum PluginHost {
     }
 
     /// A repository file's Fossil project code (config 'project-code'),
-    /// which never changes; empty if unreadable.
+    /// which never changes; empty if unreadable. Read once per file: the
+    /// Apps list asks for every repository's code for each app on each
+    /// redraw, on the main thread, and a read can wait up to 2 s on a
+    /// sync's write lock (STONE_QUERY_BUSY_MS). Keyed by path and the
+    /// file's number, so a repository cloned again under the same name is
+    /// read afresh.
     nonisolated static func projectCode(_ path: String) -> String {
-        FossilQuery.rows(path, "SELECT value FROM config WHERE name='project-code'").first?.first?.lowercased() ?? ""
+        let number = (try? FileManager.default.attributesOfItem(atPath: path))?[.systemFileNumber] as? Int
+        let key = "\(path)#\(number ?? -1)"
+        if let known = codes.get(key) { return known }
+        let code = FossilQuery.rows(path, "SELECT value FROM config WHERE name='project-code'").first?.first?.lowercased() ?? ""
+        if !code.isEmpty, number != nil { codes.set(key, code) }
+        return code
+    }
+    private static let codes = CodeCache()
+    private final class CodeCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var known: [String: String] = [:]
+        func get(_ key: String) -> String? { lock.lock(); defer { lock.unlock() }; return known[key] }
+        func set(_ key: String, _ code: String) { lock.lock(); known[key] = code; lock.unlock() }
     }
     @MainActor
     static func place(_ repo: Repo, _ store: RepoStore) -> Place {
