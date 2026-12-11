@@ -1182,17 +1182,21 @@ enum HostCache {
     static let readLimit: Int64 = 1 << 20
     /// Budgets (to be pinned with OCX before migration, wasm-host.md).
     static let entryLimit: Int64 = 512 << 20
-    static let storageLimit: Int64 = 4 << 30
+    /// 16 GiB in all: the maintainer's choice, Dec 11.
+    static let storageLimit: Int64 = 16 << 30
     static let transferSeconds: TimeInterval = 30 * 60
     static let failureLimit = 100
 
-    /// Read grants: app -> apps whose cached files it may read. Proposed by
-    /// Stone for the maintainer's confirmation (ollama af92b331e9): Airport
-    /// Game reads Stone Media's public map data.
+    /// Read grants: app -> apps whose cached files it may read without
+    /// holding its own reference (ollama af92b331e9). Airport Game reads
+    /// Stone Media's (app `media`) map data. Any app may also get the same
+    /// file itself, which joins or reuses the one verified copy: the
+    /// maintainer, Dec 11, on Airport Game: "Why shouldn't it be able to
+    /// trigger fetches?"
     static let readGrants: [String: Set<String>] = ["airport-game": ["media"]]
 
     private static let lock = NSLock()
-    private static var tasks: [String: (task: URLSessionDownloadTask, size: Int64)] = [:]
+    private static var tasks: [String: (task: URLSessionDownloadTask, size: Int64, watch: NSKeyValueObservation)] = [:]
     private static var failed: [String: (message: String, size: Int64)] = [:]
     private static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -1319,28 +1323,35 @@ enum HostCache {
 
     /// Fetch's destination rules (wasm-host.md#fetch): HTTPS, no
     /// credentials or fragment, no local, private or special-use address.
-    /// Checked on the address as written, here and at each redirect; the
-    /// address actually connected to isn't checked yet (Stone's fetch
-    /// doesn't either).
+    /// Checked on the address as written, here and at each redirect. An IPv4
+    /// address in any spelling the resolver takes (127.1, 2130706433,
+    /// 0x7f.0.0.1, octal) is judged by its value; IPv6 literals and dotless
+    /// names are refused. The address a name resolves to isn't checked yet
+    /// (Stone's fetch doesn't either).
     static func allowed(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil, url.fragment == nil,
-              let host = url.host?.lowercased(), !host.isEmpty else { return false }
+              var host = url.host?.lowercased(), !host.isEmpty else { return false }
+        while host.hasSuffix(".") { host.removeLast() }
+        if host.contains(":") || host.hasPrefix("[") || !host.contains(".") { return false }
         if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local") || host.hasSuffix(".internal") {
             return false
         }
-        let parts = host.split(separator: ".").compactMap { Int($0) }
-        if parts.count == 4, host.split(separator: ".").count == 4 {
-            let (a, b) = (parts[0], parts[1])
-            if a == 0 || a == 10 || a == 127 || a >= 224 || (a == 169 && b == 254) || (a == 172 && (16...31).contains(b))
-                || (a == 192 && b == 168) || (a == 100 && (64...127).contains(b)) { return false }
+        var address = in_addr()
+        if inet_aton(host, &address) != 0 {
+            let v = UInt32(bigEndian: address.s_addr)
+            let a = v >> 24, b = (v >> 16) & 0xff, c = (v >> 8) & 0xff
+            let refused = a == 0 || a == 10 || a == 127 || a >= 224
+                || (a == 169 && b == 254) || (a == 172 && (16...31).contains(b)) || (a == 192 && b == 168)
+                || (a == 100 && (64...127).contains(b)) || (a == 198 && (18...19).contains(b))
+                || (a == 192 && b == 0 && (c == 0 || c == 2)) || (a == 198 && b == 51 && c == 100)
+                || (a == 203 && b == 0 && c == 113)
+            return !refused
         }
-        if host.contains(":") || host.hasPrefix("[") { return false } // IPv6 literals: refused for now
         return true
     }
-
     final class Redirects: NSObject, URLSessionTaskDelegate {
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+                        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
             let hops = (task.taskDescription.flatMap(Int.init) ?? 0) + 1
             task.taskDescription = String(hops)
             if hops <= 3, let url = request.url, HostCache.allowed(url) {
@@ -1382,9 +1393,11 @@ enum HostCache {
             defer { lock.unlock() }
             // ...then publish only if this transfer is still the current one
             // and someone still holds a reference (drop can't be undone).
-            guard tasks[sha3]?.task.taskIdentifier == mine else { return }
+            guard let current = tasks[sha3], current.task.taskIdentifier == mine else { return }
+            current.watch.invalidate()
             tasks[sha3] = nil
             var why = outcome
+            if current.task.countOfBytesReceived > size { why = "it sent more than \(size) bytes" }
             if why == nil {
                 if holders(sha3).isEmpty { return }
                 why = publish(sha3, location)
@@ -1396,7 +1409,11 @@ enum HostCache {
             }
         }
         mine = task.taskIdentifier
-        tasks[sha3] = (task, size)
+        // Stop a transfer as soon as it passes the size its record gives.
+        let watch = task.observe(\.countOfBytesReceived) { observed, _ in
+            if observed.countOfBytesReceived > size { observed.cancel() }
+        }
+        tasks[sha3] = (task, size, watch)
         failed[sha3] = nil
         addRef(app, sha3)
         task.resume()
@@ -1482,7 +1499,10 @@ enum HostCache {
         defer { lock.unlock() }
         try? FileManager.default.removeItem(at: ref(app, sha3))
         if holders(sha3).isEmpty {
-            if let fetching = tasks.removeValue(forKey: sha3) { fetching.task.cancel() }
+            if let fetching = tasks.removeValue(forKey: sha3) {
+                fetching.watch.invalidate()
+                fetching.task.cancel()
+            }
             failed[sha3] = nil
             try? FileManager.default.removeItem(at: file(sha3))
             let links = (try? FileManager.default.contentsOfDirectory(atPath: playDirectory.path)) ?? []
