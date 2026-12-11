@@ -17,4 +17,4 @@
 #
 # Hello stays in ios/Stone/Apps/hello, in source.
 # The Console: ocx-console's public wasm release (stone forum a12d40ff97).
-console ocx-console e1698e438fd8fab4b9628b088e73fa4862a487e7 227685496ee0c47eccee02bf6d50dca4253ee81fff11dbe91db1a04fd2232725 04afe35575413e1b9038fbbd3c51b6e1715c8ff0042523a7e36d8578775978d9 https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/227685496ee0/app.wasm https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/227685496ee0/release.txt
+console ocx-console e1698e438fd8fab4b9628b088e73fa4862a487e7 b3caa534708648f8a7cb17257f48273e0dd142a6f85eed7cf44e7361d775ec69 7a7c600a956b043621f3a85a12174f47807b8cdebdf891204bf64af89c41c641 https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/b3caa5347086/app.wasm https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/b3caa5347086/release.txt
