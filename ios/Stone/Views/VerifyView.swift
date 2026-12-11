@@ -1099,7 +1099,8 @@ struct VerifyView: View {
             case .success(let sent, let received)? where fresh:
                 let match = counts.map { $0.sent == sent && $0.received == received } ?? false
                 outcome.passed = match
-                outcome.detail = "sent \(sent), received \(received) in "
+                outcome.detail = (record?.readOnly == true ? "read-only here, pulled: " : "")
+                    + "sent \(sent), received \(received) in "
                     + String(format: "%.1f", Date().timeIntervalSince(started)) + " s"
                     + (match ? "" : "; Fossil's output had no matching counts line")
             case let status?:
