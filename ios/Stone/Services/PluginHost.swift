@@ -224,6 +224,8 @@ enum PluginHost {
                 HangLog.appFault("v1 \(failure["code"] ?? "")",
                                  "An app's fossil \(operation) gave \(failure["code"] ?? ""): \(failure["message"] ?? "")")
             }
+        case "ocx_host_v1.fetch": reply = HostV1Calls.fetch(fields)
+        case "ocx_host_v1.media": reply = HostV1Calls.media(fields, host)
         case "ocx_host_v1.cache":
             reply = HostCache.answer(fields, host)
         case "fetch": reply = fetch(fields)
@@ -1700,5 +1702,134 @@ enum HostCache {
             do { try FileManager.default.linkItem(at: file(sha3), to: link) } catch { return nil }
         }
         return link
+    }
+}
+
+/// ocx_host_v1 `fetch` and `media`, as OCX dev's draft defines them (ollama
+/// docs/wasm-host.md at 92080aa471, #fetch and #media), so apps can move off
+/// console_host's older calls. fetch gives the body as base64, so binary
+/// answers (map files, images) arrive whole, unlike console_host fetch's
+/// text (Airport Game asked for binary fetch, Dec 11).
+enum HostV1Calls {
+    static let fetchLimit = 5 * 1_048_576
+
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForRequest = 10
+        configuration.timeoutIntervalForResource = 10
+        return URLSession(configuration: configuration, delegate: HostCache.Redirects(), delegateQueue: nil)
+    }()
+
+    /// fetch {url}: one HTTPS GET, no cookies or caller headers, public
+    /// destinations only (checked again at each of at most 3 redirects),
+    /// 10 seconds, 5 MiB after decompression. {status, type, base64}, the
+    /// status even when it isn't 2xx.
+    static func fetch(_ fields: [String: Any]) -> [String: Any] {
+        if let extra = fields.keys.first(where: { $0 != "url" }) {
+            return HostV1.error("invalid", "fetch takes no field \(extra)")
+        }
+        guard let text = fields["url"] as? String, let url = URL(string: text), url.scheme != nil else {
+            return HostV1.error("invalid", "fetch needs url, an address")
+        }
+        guard HostCache.allowed(url) else {
+            return HostV1.error("denied", "fetch reaches only public HTTPS addresses, without credentials or a fragment")
+        }
+        var request = URLRequest(url: url)
+        request.httpShouldHandleCookies = false
+        var reply: [String: Any] = HostV1.error("failed", "no answer")
+        let done = DispatchSemaphore(value: 0)
+        session.dataTask(with: request) { data, response, error in
+            defer { done.signal() }
+            if let error {
+                reply = HostV1.error("failed", error.localizedDescription)
+                return
+            }
+            let body = data ?? Data()
+            guard body.count <= fetchLimit else {
+                reply = HostV1.error("limit", "the answer is over 5 MiB")
+                return
+            }
+            let http = response as? HTTPURLResponse
+            reply = ["status": http?.statusCode ?? 0,
+                     "type": http?.value(forHTTPHeaderField: "Content-Type") ?? "",
+                     "base64": body.base64EncodedString()]
+        }.resume()
+        done.wait()
+        return reply
+    }
+
+    /// The app that last started playback: it owns the phone's one player
+    /// and alone may pause it or read its status (the draft; sharing that
+    /// with other apps waits on the maintainer).
+    private static var owner = ""
+    private static let ownerLock = NSLock()
+
+    /// media {operation: play (exactly one of url, sha3; title optional) |
+    /// pause | status}. Playback answers {}; status answers state, title,
+    /// position and duration (null if unknown). A url follows fetch's
+    /// destination rules; a sha3 resolves only within the caller's cache
+    /// scope (HostCache.visible).
+    static func media(_ fields: [String: Any], _ host: PluginHost.Context) -> [String: Any] {
+        guard let operation = fields["operation"] as? String else {
+            return HostV1.error("invalid", "media needs an operation: play, pause or status")
+        }
+        let allowedFields: Set<String> = operation == "play" ? ["operation", "url", "sha3", "title"] : ["operation"]
+        if let extra = fields.keys.first(where: { !allowedFields.contains($0) }) {
+            return HostV1.error("invalid", "media \(operation) takes no field \(extra)")
+        }
+        let app = host.app
+        guard !app.isEmpty else { return HostV1.error("denied", "this app has no player") }
+        switch operation {
+        case "play":
+            let url = fields["url"] as? String, sha3 = fields["sha3"] as? String
+            guard (url == nil) != (sha3 == nil) else { return HostV1.error("invalid", "play takes exactly one of url and sha3") }
+            let target: URL
+            if let sha3 {
+                guard HostCache.isKey(sha3) else { return HostV1.error("invalid", "sha3 is 64 lowercase hex digits") }
+                guard let file = HostCache.playable(sha3, app: app, name: "", type: "") else {
+                    return HostV1.error("not_cached", "\(sha3) isn't in this app's cache")
+                }
+                target = file
+            } else {
+                guard let text = url, let address = URL(string: text), HostCache.allowed(address) else {
+                    return HostV1.error("denied", "play reaches only public HTTPS addresses")
+                }
+                target = address
+            }
+            let title = fields["title"] as? String ?? ""
+            ownerLock.lock(); owner = app; ownerLock.unlock()
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    let player = PodcastPlayer.shared
+                    if player.current?.audioURL != target {
+                        player.play(PodcastEpisode(title: title.isEmpty ? target.lastPathComponent : title,
+                                                   date: nil, audioURL: target), feedTitle: "")
+                    } else {
+                        player.resume()
+                    }
+                }
+            }
+            return [:]
+        case "pause", "status":
+            ownerLock.lock(); let owns = owner == app; ownerLock.unlock()
+            guard owns else { return HostV1.error("denied", "another app owns the player") }
+            let now: (state: String, title: String, position: Double, duration: Double) = DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    let player = PodcastPlayer.shared
+                    if operation == "pause" { player.pause() }
+                    return (state: player.current == nil ? "stopped" : (player.playing ? "playing" : "paused"),
+                            title: player.current?.title ?? "", position: player.position, duration: player.duration)
+                }
+            }
+            if operation == "pause" { return [:] }
+            return ["state": now.state, "title": now.title, "position": max(0, now.position),
+                    "duration": now.duration > 0 ? (now.duration as Any) : (NSNull() as Any)]
+        default:
+            return HostV1.error("invalid", "media has no operation \(operation)")
+        }
     }
 }

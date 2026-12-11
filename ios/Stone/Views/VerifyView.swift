@@ -323,6 +323,7 @@ struct VerifyView: View {
         session.auto.append(failedFetchSaysWhy())
         session.auto.append(binaryPageWhole())
         session.auto.append(await hostCacheChecks())
+        session.auto.append(await hostV1FetchChecks())
         session.auto.append(await appFossilAllowed())
         session.auto.append(await hostV1Writes())
         session.auto.append(await serverConfirmsArtifacts())
@@ -757,6 +758,25 @@ struct VerifyView: View {
             + (scoped ? "" : "; another app could read it") + (getNeedsPost ? "" : "; get went ahead without a POST")
             + (linked ? "; playable as .mp3" : "; no playable link") + (unlinked ? "" : "; drop left the link")
             + (addNamed ? "; add named it by its SHA3" : "; add gave \(added["state"] ?? "nothing") \(added["sha3"] ?? added["error"] ?? "")")
+        return outcome
+    }
+    /// ocx_host_v1 fetch (the draft's, wasm-host.md#fetch) brings a body
+    /// whole as base64, binary or not, and refuses local destinations in any
+    /// spelling. The file: Stone's own apps.pin artifact, 1484 bytes.
+    private func hostV1FetchChecks() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "An app's v1 fetch brings bytes whole and refuses local addresses")
+        let url = "https://ollama.openbeagle.org/stone/raw/1e04921062249f14357c030322dac4c04f2b17dd5bfc5bf663205f433bc7f786"
+        let (got, refusals) = await Task.detached { () -> ([String: Any], [String]) in
+            let got = HostV1Calls.fetch(["url": url])
+            let refusals = ["https://127.1/", "https://0x7f.0.0.1/", "https://localhost./", "http://example.com/", "https://u:p@example.com/"]
+                .filter { ((HostV1Calls.fetch(["url": $0])["error"] as? [String: Any])?["code"] as? String) != "denied" }
+            return (got, refusals)
+        }.value
+        let body = (got["base64"] as? String).flatMap { Data(base64Encoded: $0) } ?? Data()
+        let whole = got["status"] as? Int == 200 && body.count == 1484 && String(decoding: body.prefix(8), as: UTF8.self) == "# Stone'"
+        outcome.passed = whole && refusals.isEmpty
+        outcome.detail = "status \(got["status"] ?? got["error"] ?? "none"), \(body.count) bytes"
+            + (refusals.isEmpty ? "; local and plain-http addresses refused" : "; not refused: \(refusals)")
         return outcome
     }
     /// Only listed Fossil commands and options reach Fossil from an app
