@@ -182,6 +182,15 @@ int stone_fossil_card(const char *const repo_paths[], int repo_count, const char
  */
 int stone_fossil_silent_listener(int *out_port);
 
+/*
+ * The SHA3-256 of the file at `path`, as 64 lowercase hex digits and a NUL
+ * in out_hex: how the host cache (ocx_host_v1 `cache`) checks a download
+ * against the sha3 a media record names before keeping it. Uses Fossil's
+ * own SHA3, under the Fossil lock. Returns 0, or -1 if the file can't be
+ * read.
+ */
+int stone_fossil_sha3_file(const char *path, char out_hex[65]);
+
 #ifdef __cplusplus
 }
 #endif

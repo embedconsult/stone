@@ -1593,3 +1593,38 @@ done:
     sqlite3_close(w);
     return rc;
 }
+
+/* ------------------------------------------------------------------ */
+/* SHA3-256 of a file, for the host cache                             */
+/* ------------------------------------------------------------------ */
+/* Fossil's incremental SHA3 (src/sha3.c): one global context, so it runs
+ * under g_fossil_lock, as every other use of Fossil's globals does. */
+struct Blob;
+void sha3sum_init(int iSize);
+void sha3sum_step_text(const char *zText, int nBytes);
+char *sha3sum_finish(struct Blob *pOut);
+
+int stone_fossil_sha3_file(const char *path, char out_hex[65]) {
+    if (path == NULL || out_hex == NULL) return -1;
+    out_hex[0] = '\0';
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    char *buffer = (char *)malloc(1 << 16);
+    if (buffer == NULL) { close(fd); return -1; }
+    int rc = 0;
+    pthread_mutex_lock(&g_fossil_lock);
+    sha3sum_init(256);
+    for (;;) {
+        ssize_t n = read(fd, buffer, 1 << 16);
+        if (n < 0) { if (errno == EINTR) continue; rc = -1; break; }
+        if (n == 0) break;
+        sha3sum_step_text(buffer, (int)n);
+    }
+    /* Always finish: it resets Fossil's context for the next caller. */
+    const char *hex = sha3sum_finish(NULL);
+    if (rc == 0) { memcpy(out_hex, hex, 64); out_hex[64] = '\0'; }
+    pthread_mutex_unlock(&g_fossil_lock);
+    free(buffer);
+    close(fd);
+    return rc;
+}

@@ -9,6 +9,18 @@
 #include <string.h>
 
 static int failures = 0;
+static char seen_name[64], seen_request[512];
+
+/* Stands in for PluginHost: records the call and answers as HostCache.read
+ * would for "abc" (base64 YWJj). */
+static char *answer(void *context, const char *name, const char *request) {
+    snprintf(seen_name, sizeof seen_name, "%s", name);
+    snprintf(seen_request, sizeof seen_request, "%s", request);
+    const char *text = "{\"data\":\"YWJj\",\"length\":3}";
+    char *copy = malloc(strlen(text) + 1);
+    if (copy) strcpy(copy, text);
+    return copy;
+}
 static void check(const char *label, int ok) {
     printf("%s: %s\n", ok ? "PASS" : "FAIL", label);
     if (!ok) failures++;
@@ -52,6 +64,30 @@ int main(int argc, char **argv) {
     free(out);
     free(err);
 
+    /* ocx_host_v1 `cache` (argv[2], scripts/stone-wasm-cache.c): the module
+     * links against Stone's imports, its call reaches the host as
+     * "ocx_host_v1.cache" with the request whole, and the reply comes back. */
+    if (argc > 2) {
+        f = fopen(argv[2], "rb");
+        if (!f) { perror(argv[2]); return 2; }
+        fseek(f, 0, SEEK_END);
+        long csize = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        unsigned char *cmodule = malloc((size_t)csize);
+        if (!cmodule || fread(cmodule, 1, (size_t)csize, f) != (size_t)csize) return 2;
+        fclose(f);
+        out = err = NULL;
+        code = stone_wasm_run_hosted(cmodule, (unsigned int)csize, env, 2, "", 0, answer, NULL, &out, &err);
+        check("cache: exit 0", code == 0);
+        if (code != 0) printf("   stderr: %s\n", err ? err : "(null)");
+        check("cache: reaches the host as ocx_host_v1.cache", strcmp(seen_name, "ocx_host_v1.cache") == 0);
+        check("cache: the request whole", strstr(seen_request, "\"operation\":\"read\"") != NULL
+              && strstr(seen_request, "\"length\":3}") != NULL);
+        check("cache: the reply reaches the page", out && strstr(out, "{\"data\":\"YWJj\",\"length\":3}") != NULL);
+        free(out);
+        free(err);
+        free(cmodule);
+    }
     printf(failures ? "\n%d FAILURE(S)\n" : "\nALL PASS\n", failures);
     return failures ? 1 : 0;
 }

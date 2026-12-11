@@ -53,10 +53,10 @@ static int32_t stone_wasm_copy_reply(wasm_exec_env_t env, uint8_t *buffer, uint3
 
 /* The agreed WASM host API (ollama docs/wasm-host.md, ocx_host_v1): its
  * calls reach the host callback as "ocx_host_v1.NAME". Stone answers
- * `fossil` (forum_post, markdown) so far; `reply` is shared. */
+ * `fossil` (forum_post, markdown) and `cache`; `reply` is shared. */
 static char *stone_wasm_copy(const char *text);
 
-static int32_t stone_wasm_v1_fossil(wasm_exec_env_t env, uint8_t *p, uint32_t n) {
+static int32_t stone_wasm_v1_call(const char *name, uint8_t *p, uint32_t n) {
     /* An exact-length request: a NUL in it is invalid, not a cut. */
     if (memchr(p, 0, n) != NULL) {
         free(stone_wasm_reply);
@@ -64,11 +64,16 @@ static int32_t stone_wasm_v1_fossil(wasm_exec_env_t env, uint8_t *p, uint32_t n)
         stone_wasm_reply_size = stone_wasm_reply ? (uint32_t)strlen(stone_wasm_reply) : 0;
         return stone_wasm_reply ? (int32_t)stone_wasm_reply_size : -1;
     }
-    return stone_wasm_call("ocx_host_v1.fossil", p, n);
+    return stone_wasm_call(name, p, n);
 }
+
+static int32_t stone_wasm_v1_fossil(wasm_exec_env_t env, uint8_t *p, uint32_t n) { return stone_wasm_v1_call("ocx_host_v1.fossil", p, n); }
+/* The host cache: get, status, read, drop of files named by their SHA3. */
+static int32_t stone_wasm_v1_cache(wasm_exec_env_t env, uint8_t *p, uint32_t n) { return stone_wasm_v1_call("ocx_host_v1.cache", p, n); }
 
 static NativeSymbol stone_wasm_v1_imports[] = {
     { "fossil", (void *)stone_wasm_v1_fossil, "(*~)i", NULL },
+    { "cache", (void *)stone_wasm_v1_cache, "(*~)i", NULL },
     { "reply", (void *)stone_wasm_copy_reply, "(*~)i", NULL },
 };
 

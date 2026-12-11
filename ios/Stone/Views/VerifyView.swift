@@ -322,6 +322,7 @@ struct VerifyView: View {
         session.auto.append(await appReadsPost())
         session.auto.append(failedFetchSaysWhy())
         session.auto.append(binaryPageWhole())
+        session.auto.append(await hostCacheChecks())
         session.auto.append(await appFossilAllowed())
         session.auto.append(await hostV1Writes())
         session.auto.append(await serverConfirmsArtifacts())
@@ -697,6 +698,41 @@ struct VerifyView: View {
         outcome.passed = status == 200 && headers["Content-Type"] == "application/wasm"
             && page == wasm && headers["Content-Length"] == String(wasm.count)
         outcome.detail = "\(status), \(page.count) of \(wasm.count) bytes" + (page == wasm ? ", the same" : ", different")
+        return outcome
+    }
+
+    /// The host cache (ocx_host_v1 `cache`, stone run 92e392368a) keeps a
+    /// download only when its SHA3-256 is the one asked for, and reads it
+    /// back by range. The file: Stone's own ios/apps.pin at df2ac2fce4, a
+    /// Fossil artifact, so its name is its SHA3-256 (1484 bytes, starting
+    /// "# Stone's").
+    private func hostCacheChecks() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "The host cache keeps a file only when its SHA3 matches, and reads it by range")
+        let good = "1e04921062249f14357c030322dac4c04f2b17dd5bfc5bf663205f433bc7f786"
+        let bad = String(good.dropLast()) + "0"
+        let url = "https://ollama.openbeagle.org/stone/raw/\(good)"
+        _ = HostCache.answer(["operation": "drop", "sha3": good])
+        _ = HostCache.answer(["operation": "drop", "sha3": bad])
+        _ = HostCache.answer(["operation": "get", "sha3": good, "url": url])
+        _ = HostCache.answer(["operation": "get", "sha3": bad, "url": url])
+        var goodState = "", badState = "", badMessage = ""
+        for _ in 0..<60 {
+            goodState = HostCache.answer(["operation": "status", "sha3": good])["state"] as? String ?? ""
+            let b = HostCache.answer(["operation": "status", "sha3": bad])
+            badState = b["state"] as? String ?? ""
+            badMessage = b["message"] as? String ?? ""
+            if goodState != "fetching", badState != "fetching" { break }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        let read = HostCache.answer(["operation": "read", "sha3": good, "offset": 2, "length": 5])
+        let text = (read["data"] as? String).flatMap { Data(base64Encoded: $0) }.map { String(decoding: $0, as: UTF8.self) } ?? ""
+        let missing = HostCache.answer(["operation": "read", "sha3": bad, "offset": 0, "length": 1])
+        let notCached = (missing["error"] as? [String: Any])?["code"] as? String == "not_cached"
+        _ = HostCache.answer(["operation": "drop", "sha3": good])
+        _ = HostCache.answer(["operation": "drop", "sha3": bad])
+        outcome.passed = goodState == "cached" && text == "Stone" && badState == "failed" && notCached
+        outcome.detail = "match: \(goodState), read \"\(text)\"; mismatch: \(badState) \(badMessage.prefix(60))"
+            + (notCached ? "" : "; a read of the refused file didn't say not_cached")
         return outcome
     }
 

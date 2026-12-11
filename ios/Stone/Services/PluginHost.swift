@@ -219,6 +219,8 @@ enum PluginHost {
                 HangLog.appFault("v1 \(failure["code"] ?? "")",
                                  "An app's fossil \(operation) gave \(failure["code"] ?? ""): \(failure["message"] ?? "")")
             }
+        case "ocx_host_v1.cache":
+            reply = HostCache.answer(fields)
         case "fetch": reply = fetch(fields)
         case "media": reply = media(fields)
         default: return nil
@@ -1128,5 +1130,180 @@ enum JSONScan {
                 }
             }
         }
+    }
+}
+
+/// The host cache, ocx_host_v1 `cache` (proposed by Stone, ollama post
+/// e02ecee61b; stone run 92e392368a): files named by their SHA3-256, kept
+/// in Stone's caches folder, which iOS (or Stone) may clear at any time.
+/// The maintainer, Dec 11: "stone-media needs to offer cached storage for
+/// OpenStreetMaps data." Per the Dec 1 boundary (stone forum 3fa2ef3dd3,
+/// 5c9af7843f), Stone owns where the cache lives; stone-media decides what
+/// to fetch and evict; any app reads what is there (Airport Game reads
+/// PMTiles by range).
+///
+/// - get {sha3, url, size?}: download url in the background, outside wasm
+///   memory; keep it only if its SHA3-256 is sha3. Answers as status.
+/// - status {sha3}: {"state": "cached", size} | "fetching" (received, size)
+///   | "failed" (message) | "absent".
+/// - read {sha3, offset, length <= 1 MiB}: {"data": base64, "length"}; a
+///   read past the end is short; "not_cached" when it isn't there.
+/// - query {sha3, sql}: a cached SQLite file (such as MBTiles) read with
+///   SQL, read-only, as the query import answers: {"rows"} or {"error"}.
+///   Blobs come back as text, so ask for hex(tile_data). The maintainer,
+///   Dec 11: "in general, we like sqlite as we already have a strong
+///   dependency on it." ATTACH is refused: it would reach other files.
+/// - drop {sha3}: stop a download and remove the file.
+///
+/// Only the cache changes, never a repository, so any page may call it.
+enum HostCache {
+    static let readLimit = 1 << 20
+
+    private static let lock = NSLock()
+    private static var tasks: [String: URLSessionDownloadTask] = [:]
+    private static var failed: [String: String] = [:]
+
+    static var directory: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("StoneCache", isDirectory: true)
+    }
+
+    static func file(_ sha3: String) -> URL { directory.appendingPathComponent(sha3) }
+
+    static func size(_ sha3: String) -> Int64? {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: file(sha3).path)
+        return (attributes?[.size] as? NSNumber)?.int64Value
+    }
+
+    static func answer(_ fields: [String: Any]) -> [String: Any] {
+        guard let operation = fields["operation"] as? String else {
+            return HostV1.error("invalid", "cache needs an operation")
+        }
+        guard let sha3 = (fields["sha3"] as? String)?.lowercased(), sha3.count == 64,
+              sha3.allSatisfy({ "0123456789abcdef".contains($0) }) else {
+            return HostV1.error("invalid", "cache needs sha3, 64 hex digits")
+        }
+        switch operation {
+        case "status": return status(sha3)
+        case "get": return get(sha3, fields)
+        case "read": return read(sha3, fields)
+        case "query": return query(sha3, fields)
+        case "drop": return drop(sha3)
+        default: return HostV1.error("invalid", "cache has no operation \(operation)")
+        }
+    }
+
+    static func status(_ sha3: String) -> [String: Any] {
+        if let size = size(sha3) { return ["state": "cached", "size": size] }
+        lock.lock()
+        defer { lock.unlock() }
+        if let task = tasks[sha3] {
+            return ["state": "fetching", "received": task.countOfBytesReceived,
+                    "size": task.countOfBytesExpectedToReceive]
+        }
+        if let why = failed[sha3] { return ["state": "failed", "message": why] }
+        return ["state": "absent"]
+    }
+
+    static func get(_ sha3: String, _ fields: [String: Any]) -> [String: Any] {
+        if size(sha3) != nil { return status(sha3) }
+        guard let text = fields["url"] as? String, let url = URL(string: text),
+              url.scheme == "https" || url.scheme == "http" else {
+            return HostV1.error("invalid", "get needs a url, http or https")
+        }
+        lock.lock()
+        var started: URLSessionDownloadTask?
+        if tasks[sha3] == nil {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 60
+            var mine = -1 // this task's identifier, set below before it runs
+            let task = URLSession.shared.downloadTask(with: request) { location, response, error in
+                lock.lock()
+                // Dropped (and perhaps asked for again) while it ran: not ours to record.
+                let current = tasks[sha3]?.taskIdentifier == mine
+                lock.unlock()
+                guard current else { return }
+                // The downloaded file is removed when this returns: keep it now.
+                let why = keep(sha3, location, response, error)
+                lock.lock()
+                if tasks[sha3]?.taskIdentifier == mine {
+                    tasks[sha3] = nil
+                    failed[sha3] = why
+                }
+                lock.unlock()
+                if let why { HangLog.appFault("cache get failed", "The host cache didn't keep \(text): \(why)") }
+            }
+            mine = task.taskIdentifier
+            tasks[sha3] = task
+            failed[sha3] = nil
+            started = task
+        }
+        lock.unlock()
+        started?.resume()
+        return status(sha3)
+    }
+
+    /// Checks a finished download against sha3 and moves it into the cache;
+    /// nil when kept, otherwise why not.
+    private static func keep(_ sha3: String, _ location: URL?, _ response: URLResponse?, _ error: Error?) -> String? {
+        if let error { return error.localizedDescription }
+        guard let location else { return "no file came back" }
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            return "HTTP \(http.statusCode)"
+        }
+        var hex = [CChar](repeating: 0, count: 65)
+        guard stone_fossil_sha3_file(location.path, &hex) == 0 else { return "couldn't read the download" }
+        let got = String(cString: hex)
+        guard got == sha3 else { return "its SHA3-256 is \(got), not the one asked for" }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try? FileManager.default.removeItem(at: file(sha3))
+            try FileManager.default.moveItem(at: location, to: file(sha3))
+        } catch {
+            return "couldn't keep it: \(error.localizedDescription)"
+        }
+        return nil
+    }
+
+    static func read(_ sha3: String, _ fields: [String: Any]) -> [String: Any] {
+        guard let total = size(sha3) else { return HostV1.error("not_cached", "\(sha3) isn't in the cache") }
+        let offset = (fields["offset"] as? NSNumber)?.int64Value ?? 0
+        let asked = (fields["length"] as? NSNumber)?.int64Value ?? 0
+        guard offset >= 0, asked >= 0 else { return HostV1.error("invalid", "offset and length are 0 or more") }
+        guard asked <= Int64(readLimit) else { return HostV1.error("invalid", "length is at most \(readLimit)") }
+        let length = max(0, min(asked, total - offset))
+        if length == 0 { return ["data": "", "length": 0] }
+        do {
+            let handle = try FileHandle(forReadingFrom: file(sha3))
+            defer { try? handle.close() }
+            try handle.seek(toOffset: UInt64(offset))
+            let data = try handle.read(upToCount: Int(length)) ?? Data()
+            return ["data": data.base64EncodedString(), "length": data.count]
+        } catch {
+            // Cleared between the size check and the read.
+            return HostV1.error("not_cached", "\(sha3): \(error.localizedDescription)")
+        }
+    }
+
+    static func query(_ sha3: String, _ fields: [String: Any]) -> [String: Any] {
+        guard let sql = fields["sql"] as? String, !sql.isEmpty else { return HostV1.error("invalid", "query needs sql") }
+        guard sql.range(of: "attach", options: .caseInsensitive) == nil else {
+            return HostV1.error("invalid", "query reads only the cached file: no ATTACH")
+        }
+        guard size(sha3) != nil else { return HostV1.error("not_cached", "\(sha3) isn't in the cache") }
+        switch FossilQuery.read(file(sha3).path, sql) {
+        case .success(let rows): return ["rows": rows]
+        case .failure(let failure): return HostV1.error("failed", failure.message)
+        }
+    }
+
+    static func drop(_ sha3: String) -> [String: Any] {
+        lock.lock()
+        let task = tasks.removeValue(forKey: sha3)
+        failed[sha3] = nil
+        lock.unlock()
+        task?.cancel()
+        try? FileManager.default.removeItem(at: file(sha3))
+        return ["state": "absent"]
     }
 }
