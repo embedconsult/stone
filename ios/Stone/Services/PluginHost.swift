@@ -1410,7 +1410,10 @@ enum HostCache {
             if hops <= 3, let url = request.url, HostCache.allowed(url) {
                 completionHandler(request)
             } else {
-                completionHandler(nil) // ends at the redirect: not 2xx, so not kept
+                // Ends at the redirect (not 2xx, so the cache keeps nothing); the
+                // mark tells v1 fetch which of the draft's codes to answer.
+                task.taskDescription = hops > 3 ? "limit" : "denied"
+                completionHandler(nil)
             }
         }
     }
@@ -1726,8 +1729,13 @@ enum HostV1Calls {
 
     /// fetch {url}: one HTTPS GET, no cookies or caller headers, public
     /// destinations only (checked again at each of at most 3 redirects),
-    /// 10 seconds, 5 MiB after decompression. {status, type, base64}, the
-    /// status even when it isn't 2xx.
+    /// 10 seconds, 5 MiB after decompression, counted as the bytes arrive.
+    /// {status, type, base64}, the status even when it isn't 2xx. Errors:
+    /// invalid, denied (a destination, or a redirect to one), limit (size,
+    /// time, a 4th redirect), failed (transport).
+    /// Not yet as the draft: no per-app allowed origins (Stone has no
+    /// release manifest yet), and the address a name resolves to isn't
+    /// checked, only the address as written.
     static func fetch(_ fields: [String: Any]) -> [String: Any] {
         if let extra = fields.keys.first(where: { $0 != "url" }) {
             return HostV1.error("invalid", "fetch takes no field \(extra)")
@@ -1740,32 +1748,69 @@ enum HostV1Calls {
         }
         var request = URLRequest(url: url)
         request.httpShouldHandleCookies = false
-        var reply: [String: Any] = HostV1.error("failed", "no answer")
-        let done = DispatchSemaphore(value: 0)
-        session.dataTask(with: request) { data, response, error in
-            defer { done.signal() }
-            if let error {
-                reply = HostV1.error("failed", error.localizedDescription)
-                return
-            }
-            let body = data ?? Data()
-            guard body.count <= fetchLimit else {
-                reply = HostV1.error("limit", "the answer is over 5 MiB")
-                return
-            }
-            let http = response as? HTTPURLResponse
-            reply = ["status": http?.statusCode ?? 0,
-                     "type": http?.value(forHTTPHeaderField: "Content-Type") ?? "",
-                     "base64": body.base64EncodedString()]
-        }.resume()
-        done.wait()
-        return reply
+        let collector = Collector(limit: fetchLimit)
+        let task = session.dataTask(with: request)
+        task.delegate = collector
+        task.resume()
+        collector.done.wait()
+        if let mark = task.taskDescription, mark == "limit" || mark == "denied" {
+            return HostV1.error(mark, mark == "limit" ? "more than 3 redirects" : "a redirect to an address fetch may not reach")
+        }
+        if collector.over { return HostV1.error("limit", "the answer is over 5 MiB") }
+        if let error = collector.error {
+            if (error as NSError).code == NSURLErrorTimedOut { return HostV1.error("limit", "no answer within 10 seconds") }
+            return HostV1.error("failed", error.localizedDescription)
+        }
+        let http = collector.response as? HTTPURLResponse
+        return ["status": http?.statusCode ?? 0,
+                "type": http?.value(forHTTPHeaderField: "Content-Type") ?? "",
+                "base64": collector.body.base64EncodedString()]
     }
 
+    /// One fetch's bytes, counted as they arrive (after decompression), so
+    /// a small compressed answer that expands past the limit is stopped
+    /// before it fills memory.
+    final class Collector: NSObject, URLSessionDataDelegate {
+        let limit: Int
+        let done = DispatchSemaphore(value: 0)
+        var body = Data()
+        var response: URLResponse?
+        var error: Error?
+        var over = false
+        init(limit: Int) { self.limit = limit }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+            self.response = response
+            if response.expectedContentLength > Int64(limit) {
+                over = true
+                completionHandler(.cancel)
+            } else {
+                completionHandler(.allow)
+            }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            if body.count + data.count > limit {
+                over = true
+                dataTask.cancel()
+            } else {
+                body.append(data)
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if !over { self.error = error }
+            done.signal()
+        }
+    }
     /// The app that last started playback: it owns the phone's one player
     /// and alone may pause it or read its status (the draft; sharing that
     /// with other apps waits on the maintainer).
     private static var owner = ""
+    /// What the owner started; when the player holds something else (Stone's
+    /// own player, console_host media), no app owns it.
+    private static var ownerTarget: URL?
     private static let ownerLock = NSLock()
 
     /// media {operation: play (exactly one of url, sha3; title optional) |
@@ -1785,8 +1830,13 @@ enum HostV1Calls {
         guard !app.isEmpty else { return HostV1.error("denied", "this app has no player") }
         switch operation {
         case "play":
+            guard (fields["url"] == nil) != (fields["sha3"] == nil) else {
+                return HostV1.error("invalid", "play takes exactly one of url and sha3")
+            }
+            if fields["url"] != nil, !(fields["url"] is String) { return HostV1.error("invalid", "url is text") }
+            if fields["sha3"] != nil, !(fields["sha3"] is String) { return HostV1.error("invalid", "sha3 is text") }
+            if fields["title"] != nil, !(fields["title"] is String) { return HostV1.error("invalid", "title is text") }
             let url = fields["url"] as? String, sha3 = fields["sha3"] as? String
-            guard (url == nil) != (sha3 == nil) else { return HostV1.error("invalid", "play takes exactly one of url and sha3") }
             let target: URL
             if let sha3 {
                 guard HostCache.isKey(sha3) else { return HostV1.error("invalid", "sha3 is 64 lowercase hex digits") }
@@ -1801,7 +1851,7 @@ enum HostV1Calls {
                 target = address
             }
             let title = fields["title"] as? String ?? ""
-            ownerLock.lock(); owner = app; ownerLock.unlock()
+            ownerLock.lock(); owner = app; ownerTarget = target; ownerLock.unlock()
             DispatchQueue.main.sync {
                 MainActor.assumeIsolated {
                     let player = PodcastPlayer.shared
@@ -1815,8 +1865,11 @@ enum HostV1Calls {
             }
             return [:]
         case "pause", "status":
-            ownerLock.lock(); let owns = owner == app; ownerLock.unlock()
-            guard owns else { return HostV1.error("denied", "another app owns the player") }
+            ownerLock.lock(); let (owns, target) = (owner == app, ownerTarget); ownerLock.unlock()
+            let current: URL? = DispatchQueue.main.sync { MainActor.assumeIsolated { PodcastPlayer.shared.current?.audioURL } }
+            guard owns, target != nil, current == target else {
+                return HostV1.error("denied", "this app doesn't own the player now")
+            }
             let now: (state: String, title: String, position: Double, duration: Double) = DispatchQueue.main.sync {
                 MainActor.assumeIsolated {
                     let player = PodcastPlayer.shared
