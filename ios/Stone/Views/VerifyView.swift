@@ -325,6 +325,7 @@ struct VerifyView: View {
         session.auto.append(binaryPageWhole())
         session.auto.append(await labWorkerRuns())
         session.auto.append(await appMenuHook())
+        session.auto.append(await fullScreenOptIn())
         session.auto.append(await hostCacheChecks())
         session.auto.append(await hostV1FetchChecks())
         session.auto.append(await appFossilAllowed())
@@ -730,6 +731,19 @@ struct VerifyView: View {
         let said = await AppMenuProbe.run(seconds: 15)
         outcome.passed = said == AppMenuProbe.expected
         outcome.detail = said
+        return outcome
+    }
+
+    /// Full screen is the app's choice (Jason, ocx-console 4c6d575fee: the
+    /// Console's bar sat under the status bar): only a page with
+    /// <meta name="stone-full-screen" content="on"> gets it. A page with just
+    /// viewport-fit=cover, as every Console page has, keeps Stone's bars.
+    private func fullScreenOptIn() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "Only an app page with <meta name=\"stone-full-screen\" content=\"on\"> gets the whole screen")
+        let with = await AppMenuProbe.optIn(true, seconds: 15)
+        let without = await AppMenuProbe.optIn(false, seconds: 15)
+        outcome.passed = with == "on" && without == "off"
+        outcome.detail = "with the meta: \(with); viewport-fit=cover alone: \(without)"
         return outcome
     }
 
@@ -1352,13 +1366,27 @@ final class AppMenuProbe: NSObject, WKScriptMessageHandler {
 
     static func run(seconds: Double) async -> String {
         let probe = AppMenuProbe()
-        return await probe.load(seconds: seconds)
+        let chrome = await probe.load(page, seconds: seconds) { $0.menuShown }
+        if chrome.menuShown { return expected }
+        return probe.said ?? "the menu didn't open in \(Int(seconds)) s"
     }
 
-    private func load(seconds: Double) async -> String {
+    /// A page with viewport-fit=cover, with or without the opt-in meta:
+    /// what AppChrome read, "on", "off", or why there's no answer.
+    static func optIn(_ meta: Bool, seconds: Double) async -> String {
+        let probe = AppMenuProbe()
+        let head = "<meta name=\"viewport\" content=\"width=device-width, viewport-fit=cover\">"
+            + (meta ? "<meta name=\"stone-full-screen\" content=\"on\">" : "")
+        let chrome = await probe.load("<!doctype html><meta charset=\"utf-8\">\(head)<title>Opt-in probe</title><p>page",
+                                      seconds: seconds) { $0.optInRead }
+        if !chrome.optInRead { return "no opt-in reading in \(Int(seconds)) s" }
+        return chrome.fullScreen ? "on" : "off"
+    }
+
+    private func load(_ html: String, seconds: Double, until done: (AppChrome) -> Bool) async -> AppChrome {
         let chrome = AppChrome()
         let handler = PluginSchemeHandler(module: [], context: PluginHost.Context(home: nil, others: []),
-                                          runner: { _, _, _, _, _, _ in AppMenuProbe.output() })
+                                          runner: { _, _, _, _, _, _ in AppMenuProbe.output(html) })
         let configuration = WKWebViewConfiguration()
         configuration.setURLSchemeHandler(handler, forURLScheme: PluginSchemeHandler.scheme)
         chrome.install(on: configuration)
@@ -1370,20 +1398,19 @@ final class AppMenuProbe: NSObject, WKScriptMessageHandler {
         probeWindow()?.addSubview(view)
         view.load(URLRequest(url: PluginSchemeHandler.start))
         let end = Date().addingTimeInterval(seconds)
-        while !chrome.menuShown && said == nil && Date() < end {
+        while !done(chrome) && said == nil && Date() < end {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
         view.stopLoading()
         view.removeFromSuperview()
         view.configuration.userContentController.removeScriptMessageHandler(forName: "probe")
         view.configuration.userContentController.removeScriptMessageHandler(forName: AppChrome.messageName)
-        if chrome.menuShown { return Self.expected }
-        return said ?? "the menu didn't open in \(Int(seconds)) s"
+        return chrome
     }
 
-    static func output() -> WasmRunner.Result {
+    static func output(_ html: String) -> WasmRunner.Result {
         var out = Data("Status: 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n".utf8)
-        out.append(Data(page.utf8))
+        out.append(Data(html.utf8))
         return WasmRunner.Result(code: 0, output: "", error: "", bytes: out)
     }
 

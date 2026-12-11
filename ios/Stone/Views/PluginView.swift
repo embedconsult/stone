@@ -19,16 +19,28 @@ struct PluginView: View {
     @State private var closing = false
     @Environment(\.dismiss) private var dismiss
 
-    // The app has the whole screen (Jason, ocx-console ce5ff357ec, option 1
-    // of stone 0342263111): no title bar or Now Playing bar of Stone's. The
-    // page draws under the status bar and home indicator if it sets
-    // viewport-fit=cover, and the keyboard's area is still kept clear.
+    // An app that opts in with <meta name="stone-full-screen" content="yes">
+    // has the whole screen (Jason, ocx-console ce5ff357ec, option 1 of stone
+    // 0342263111): no bars of Stone's, and the page draws under the status
+    // bar and home indicator. Any other app keeps a top bar (Apps, its name,
+    // its menu) and Now Playing, inside the safe areas: a page that set
+    // viewport-fit=cover without padding for them put its controls where
+    // no finger reaches (Jason, ocx-console 4c6d575fee: "I cannot open the
+    // discussion list"). The keyboard's area is kept clear either way.
     var body: some View {
         Group {
             if let handler {
                 PluginWebView(handler: handler, chrome: chrome)
-                    .ignoresSafeArea(.container)
+                    .ignoresSafeArea(chrome.fullScreen ? SafeAreaRegions.container : [])
                     .overlay { WaitingNotice(handler: handler, title: app.title) }
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        if !chrome.fullScreen {
+                            AppBar(title: app.title, menu: { chrome.menuShown = true }, close: { dismiss() })
+                        }
+                    }
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        if !chrome.fullScreen { NowPlayingBar() }
+                    }
             } else if let problem {
                 ContentUnavailableView {
                     Label("The app didn't load", systemImage: "puzzlepiece")
@@ -144,6 +156,32 @@ private struct AppRow: View {
 /// The app's menu, from window.stone.menu() or the right-edge swipe. It
 /// names the app, not Stone: a user of a distributed app needn't know what
 /// Stone or OCX are (Jason, ocx-console ce5ff357ec).
+/// The bar above an app that hasn't opted in to the whole screen: back to
+/// Stone's Apps, the app's name, and its menu (Reload, Close, Now Playing).
+private struct AppBar: View {
+    let title: String
+    let menu: () -> Void
+    let close: () -> Void
+
+    var body: some View {
+        HStack {
+            Button(action: close) {
+                Label("Apps", systemImage: "chevron.left")
+            }
+            Spacer()
+            Text(title).font(.headline).lineLimit(1)
+            Spacer()
+            Button(action: menu) {
+                Image(systemName: "ellipsis.circle")
+            }
+            .accessibilityLabel("\(title) menu")
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 8)
+        .background(.bar)
+    }
+}
+
 private struct AppMenu: View {
     let title: String
     let reload: () -> Void
@@ -177,6 +215,11 @@ private struct AppMenu: View {
 @MainActor
 final class AppChrome: NSObject, ObservableObject, WKScriptMessageHandler, UIGestureRecognizerDelegate {
     @Published var menuShown = false
+    /// The page opted in to the whole screen with
+    /// <meta name="stone-full-screen" content="yes"> (read at document end).
+    @Published var fullScreen = false
+    /// The opt-in has been read for the current page (Verify's check).
+    var optInRead = false
     weak var webView: WKWebView?
 
     static let messageName = "stoneMenu"
@@ -188,9 +231,20 @@ final class AppChrome: NSObject, ObservableObject, WKScriptMessageHandler, UIGes
         })();
         """, injectionTime: .atDocumentStart, forMainFrameOnly: true)
 
-    /// Gives a configuration the hook, answered by this chrome.
+    /// The page's opt-in to the whole screen, read once its document is
+    /// parsed: exactly <meta name="stone-full-screen" content="on"> (agreed
+    /// with Console Dev and Baseball Beagle). Its reply is told from menu()'s
+    /// by its text.
+    static let optIn = WKUserScript(source: """
+        window.webkit.messageHandlers.\(messageName).postMessage(
+          document.querySelector('meta[name="stone-full-screen"][content="on"]') ? "full-screen:on" : "full-screen:off");
+        """, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
+
+    /// Gives a configuration the hook and the opt-in check, answered by
+    /// this chrome.
     func install(on configuration: WKWebViewConfiguration) {
         configuration.userContentController.addUserScript(Self.hook)
+        configuration.userContentController.addUserScript(Self.optIn)
         configuration.userContentController.add(self, name: Self.messageName)
     }
 
@@ -204,7 +258,12 @@ final class AppChrome: NSObject, ObservableObject, WKScriptMessageHandler, UIGes
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        menuShown = true
+        if let body = message.body as? String, body.hasPrefix("full-screen:") {
+            fullScreen = body == "full-screen:on"
+            optInRead = true
+        } else {
+            menuShown = true
+        }
     }
 
     @objc func edgeSwiped(_ gesture: UIScreenEdgePanGestureRecognizer) {
