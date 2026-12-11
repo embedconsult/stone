@@ -84,6 +84,8 @@ int main(int argc, char **argv) {
         check("cache: the request whole", strstr(seen_request, "\"operation\":\"read\"") != NULL
               && strstr(seen_request, "\"length\":3}") != NULL);
         check("cache: the reply reaches the page", out && strstr(out, "{\"data\":\"YWJj\",\"length\":3}") != NULL);
+        const char *first = out ? strstr(out, "{\"data\"") : NULL;
+        check("cache: console_host.reply reads the same v1 reply", first && strstr(first + 1, "\n{\"data\":\"YWJj\",\"length\":3}") != NULL);
         free(out);
         free(err);
         free(cmodule);

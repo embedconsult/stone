@@ -741,12 +741,22 @@ struct VerifyView: View {
         _ = HostCache.answer(["operation": "drop", "sha3": good], post)
         _ = HostCache.answer(["operation": "drop", "sha3": bad], post)
         let unlinked = link.map { !FileManager.default.fileExists(atPath: $0.path) } ?? false
+        // add: the same file with no hash given; the host names it by its SHA3.
+        var added: [String: Any] = [:]
+        for _ in 0..<60 {
+            added = HostCache.answer(["operation": "add", "url": url], post)
+            if added["state"] as? String != "fetching" { break }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        let addNamed = added["state"] as? String == "cached" && added["sha3"] as? String == good
+        _ = HostCache.answer(["operation": "drop", "sha3": good], post)
         outcome.passed = goodState == "cached" && text == "Stone" && badState == "failed" && notCached
-            && scoped && getNeedsPost && linked && unlinked
+            && scoped && getNeedsPost && linked && unlinked && addNamed
         outcome.detail = "match: \(goodState), read \"\(text)\"; mismatch: \(badState) \(badMessage.prefix(60))"
             + (notCached ? "" : "; a read of the refused file didn't say not_cached")
             + (scoped ? "" : "; another app could read it") + (getNeedsPost ? "" : "; get went ahead without a POST")
             + (linked ? "; playable as .mp3" : "; no playable link") + (unlinked ? "" : "; drop left the link")
+            + (addNamed ? "; add named it by its SHA3" : "; add gave \(added["state"] ?? "nothing") \(added["sha3"] ?? added["error"] ?? "")")
         return outcome
     }
     /// Only listed Fossil commands and options reach Fossil from an app
