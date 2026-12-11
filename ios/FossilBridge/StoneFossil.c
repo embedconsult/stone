@@ -21,6 +21,7 @@
 #include <pthread.h>
 #include <setjmp.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -868,7 +869,7 @@ static void query_why(char **why, const char *what, sqlite3 *db) {
     if (*why) snprintf(*why, n, msg ? "Error: %s: %s" : "Error: %s", what, msg);
 }
 
-static int query_read(const char *repo_path, const char *sql, char **out_text, char **why) {
+static int query_read(const char *repo_path, const char *sql, char **out_text, char **why, int app) {
     sqlite3 *db = NULL;
     /* Read-only + no-mutex, same reasoning as the caller this replaces: this
      * takes no write lock of its own, and waits a bounded time for one the
@@ -880,11 +881,22 @@ static int query_read(const char *repo_path, const char *sql, char **out_text, c
         return -1;
     }
     sqlite3_busy_timeout(db, STONE_QUERY_BUSY_MS);
+    /* An app's SQL reaches only this file (no ATTACH). */
+    if (app) sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, 0);
 
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK || stmt == NULL) {
         if (stmt == NULL && sqlite3_errcode(db) == SQLITE_OK) query_why(why, "no statement in the query", NULL);
         else query_why(why, "the query", db);
+        sqlite3_close(db);
+        return -1;
+    }
+
+    /* ...and only reads: a read-only connection still runs VACUUM INTO,
+     * which writes a new file anywhere Stone may write (host-cache review). */
+    if (app && !sqlite3_stmt_readonly(stmt)) {
+        query_why(why, "an app's query may only read", NULL);
+        sqlite3_finalize(stmt);
         sqlite3_close(db);
         return -1;
     }
@@ -944,7 +956,7 @@ int stone_fossil_query(const char *repo_path, const char *sql, char **out_text) 
      * failing (SQLITE_BUSY "in PRAGMA table_info(ticketchng)", "SQL: COMMIT"
      * on the phone, 2026-11-02). They come back to the caller as -1 instead. */
     stoneLogMuted = 1;
-    int rc = query_read(repo_path, sql, out_text, NULL);
+    int rc = query_read(repo_path, sql, out_text, NULL, 0);
     stoneLogMuted = 0;
     return rc;
 }
@@ -954,7 +966,7 @@ int stone_fossil_query_why(const char *repo_path, const char *sql, char **out_te
     if (repo_path == NULL || sql == NULL || out_text == NULL) return -1;
     *out_text = NULL;
     stoneLogMuted = 1;
-    int rc = query_read(repo_path, sql, out_text, why_text);
+    int rc = query_read(repo_path, sql, out_text, why_text, 1);
     stoneLogMuted = 0;
     return rc;
 }
@@ -1133,6 +1145,11 @@ int stone_fossil_query_shell(const char *repo_path, const char *sql, const char 
         }
         next = tail;
         if (stmt == NULL) continue;   /* only whitespace or a comment was left */
+        if (!sqlite3_stmt_readonly(stmt)) {   /* VACUUM INTO writes files (host-cache review) */
+            error = sqlite3_mprintf("Error: an app's sql may only read");
+            sqlite3_finalize(stmt);
+            break;
+        }
         int rows = 0, rc = SQLITE_DONE;
         while (!failed && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
             int n = sqlite3_column_count(stmt);
@@ -1592,4 +1609,83 @@ done:
     sqlite3_free(sentence);
     sqlite3_close(w);
     return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* SHA3-256 of a file, for the host cache                             */
+/* ------------------------------------------------------------------ */
+/* FIPS 202 SHA3-256 (Keccak-f[1600], rate 136 bytes), on a context of its
+ * own: Fossil's incremental SHA3 is one global context, which would need
+ * the Fossil lock for the whole file and stall every Fossil command and
+ * the download queue behind a large map file (host-cache review). Checked
+ * against the FIPS vectors by scripts/linux-query-driver.c. */
+static const uint64_t stone_keccak_rc[24] = {
+    0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808aULL, 0x8000000080008000ULL,
+    0x000000000000808bULL, 0x0000000080000001ULL, 0x8000000080008081ULL, 0x8000000000008009ULL,
+    0x000000000000008aULL, 0x0000000000000088ULL, 0x0000000080008009ULL, 0x000000008000000aULL,
+    0x000000008000808bULL, 0x800000000000008bULL, 0x8000000000008089ULL, 0x8000000000008003ULL,
+    0x8000000000008002ULL, 0x8000000000000080ULL, 0x000000000000800aULL, 0x800000008000000aULL,
+    0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL,
+};
+static const int stone_keccak_rot[24] = { 1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44 };
+static const int stone_keccak_pi[24] = { 10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1 };
+#define STONE_ROTL64(x, n) (((x) << (n)) | ((x) >> (64 - (n))))
+
+static void stone_keccakf(uint64_t st[25]) {
+    uint64_t bc[5], t;
+    for (int round = 0; round < 24; round++) {
+        for (int i = 0; i < 5; i++) bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^ st[i + 15] ^ st[i + 20];
+        for (int i = 0; i < 5; i++) {
+            t = bc[(i + 4) % 5] ^ STONE_ROTL64(bc[(i + 1) % 5], 1);
+            for (int j = 0; j < 25; j += 5) st[j + i] ^= t;
+        }
+        t = st[1];
+        for (int i = 0; i < 24; i++) {
+            int j = stone_keccak_pi[i];
+            bc[0] = st[j];
+            st[j] = STONE_ROTL64(t, stone_keccak_rot[i]);
+            t = bc[0];
+        }
+        for (int j = 0; j < 25; j += 5) {
+            for (int i = 0; i < 5; i++) bc[i] = st[j + i];
+            for (int i = 0; i < 5; i++) st[j + i] ^= (~bc[(i + 1) % 5]) & bc[(i + 2) % 5];
+        }
+        st[0] ^= stone_keccak_rc[round];
+    }
+}
+
+int stone_fossil_sha3_file(const char *path, char out_hex[65]) {
+    if (path == NULL || out_hex == NULL) return -1;
+    out_hex[0] = '\0';
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    unsigned char *buffer = (unsigned char *)malloc(1 << 16);
+    if (buffer == NULL) { close(fd); return -1; }
+    enum { RATE = 136 };
+    uint64_t st[25];
+    memset(st, 0, sizeof st);
+    int pt = 0, rc = 0;
+    for (;;) {
+        ssize_t n = read(fd, buffer, 1 << 16);
+        if (n < 0) { if (errno == EINTR) continue; rc = -1; break; }
+        if (n == 0) break;
+        for (ssize_t k = 0; k < n; k++) {
+            st[pt / 8] ^= (uint64_t)buffer[k] << (8 * (pt % 8));
+            if (++pt == RATE) { stone_keccakf(st); pt = 0; }
+        }
+    }
+    free(buffer);
+    close(fd);
+    if (rc != 0) return -1;
+    st[pt / 8] ^= (uint64_t)0x06 << (8 * (pt % 8));
+    st[(RATE - 1) / 8] ^= (uint64_t)0x80 << (8 * ((RATE - 1) % 8));
+    stone_keccakf(st);
+    static const char digits[] = "0123456789abcdef";
+    for (int k = 0; k < 32; k++) {
+        unsigned b = (unsigned)((st[k / 8] >> (8 * (k % 8))) & 0xff);
+        out_hex[2 * k] = digits[b >> 4];
+        out_hex[2 * k + 1] = digits[b & 15];
+    }
+    out_hex[64] = '\0';
+    return 0;
 }

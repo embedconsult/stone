@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import UniformTypeIdentifiers
 
 /// Runs Stone's apps: WebAssembly modules bundled in Stone's own build
 /// (Apps/NAME/app.wasm, with a release.txt naming the project and check-in
@@ -50,11 +51,14 @@ enum PluginHost {
         /// This run answers a POST from the app's own page, so ocx_host_v1
         /// writes may go ahead (docs/wasm-host.md: never on GET or HEAD).
         let writable: Bool
+        /// The app's name (Apps/NAME), whose cache references this run uses.
+        let app: String
 
-        init(home: Place?, others: [Place], writable: Bool = false) {
+        init(home: Place?, others: [Place], writable: Bool = false, app: String = "") {
             self.home = home
             self.others = others
             self.writable = writable
+            self.app = app
         }
 
         func place(_ name: String?) -> Place? {
@@ -149,7 +153,7 @@ enum PluginHost {
     nonisolated static func context(_ app: App, _ all: [Place]) -> Context {
         let matches = all.filter { !$0.code.isEmpty && $0.code == app.projectCode }
         let home = matches.count == 1 ? matches[0] : nil
-        return Context(home: home, others: all.filter { $0.code != app.projectCode })
+        return Context(home: home, others: all.filter { $0.code != app.projectCode }, app: app.name)
     }
 
     @MainActor
@@ -166,7 +170,8 @@ enum PluginHost {
         await withCheckedContinuation { continuation in
             queue.async {
                 let env = environment(context, method: method, path: path, query: query, body: body, contentType: contentType)
-                let run = Context(home: context.home, others: context.others, writable: method == "POST" && ownPage)
+                let run = Context(home: context.home, others: context.others, writable: method == "POST" && ownPage,
+                                  app: context.app)
                 let unmanaged = Unmanaged.passRetained(run)
                 defer { unmanaged.release() }
                 let input = String(decoding: body, as: UTF8.self)
@@ -219,8 +224,10 @@ enum PluginHost {
                 HangLog.appFault("v1 \(failure["code"] ?? "")",
                                  "An app's fossil \(operation) gave \(failure["code"] ?? ""): \(failure["message"] ?? "")")
             }
+        case "ocx_host_v1.cache":
+            reply = HostCache.answer(fields, host)
         case "fetch": reply = fetch(fields)
-        case "media": reply = media(fields)
+        case "media": reply = media(fields, host)
         default: return nil
         }
         guard let data = try? JSONSerialization.data(withJSONObject: reply) else { return nil }
@@ -533,9 +540,21 @@ enum PluginHost {
         return reply
     }
 
-    private static func media(_ fields: [String: Any]) -> [String: Any] {
+    /// Plays url, or, given sha3, the file stone-media put in the host
+    /// cache, when it is there (falling back to url when it isn't). The
+    /// maintainer, Dec 11: "media playback will play data served by
+    /// stone-media." name (the record's name: line) or type (its MIME type)
+    /// gives the cached file the extension AVPlayer needs.
+    private static func media(_ fields: [String: Any], _ host: Context) -> [String: Any] {
         let action = fields["action"] as? String ?? "status"
-        let url = (fields["url"] as? String).flatMap(URL.init(string:))
+        let sha3 = (fields["sha3"] as? String)?.lowercased()
+        let cached = action == "play" ? sha3.flatMap {
+            HostCache.playable($0, app: host.app, name: fields["name"] as? String ?? "", type: fields["type"] as? String ?? "")
+        } : nil
+        if action == "play", sha3 != nil, cached == nil, fields["url"] as? String == nil {
+            return HostV1.error("not_cached", "\(sha3 ?? "") isn't in the cache, and no url was given")
+        }
+        let url = cached ?? (fields["url"] as? String).flatMap(URL.init(string:))
         let title = fields["title"] as? String ?? ""
         let now: (state: String, title: String, position: Double, duration: Double) = DispatchQueue.main.sync {
             MainActor.assumeIsolated {
@@ -559,7 +578,9 @@ enum PluginHost {
                         duration: player.duration)
             }
         }
-        return ["state": now.state, "title": now.title, "position": now.position, "duration": now.duration]
+        var reply: [String: Any] = ["state": now.state, "title": now.title, "position": now.position, "duration": now.duration]
+        if action == "play", url != nil { reply["source"] = cached != nil ? "cache" : "url" }
+        return reply
     }
 }
 
@@ -1128,5 +1149,383 @@ enum JSONScan {
                 }
             }
         }
+    }
+}
+
+/// The host cache, ocx_host_v1 `cache` (ollama docs/wasm-host.md#cache,
+/// OCX dev's draft 92080aa471, ollama af92b331e9; Stone's proposal
+/// e02ecee61b): verified files named by their SHA3-256, in Stone's caches
+/// folder, which iOS (or Stone) may clear at any time. The maintainer,
+/// Dec 11: "stone-media needs to offer cached storage for OpenStreetMaps
+/// data" and "media playback will play data served by stone-media." Per
+/// the Dec 1 boundary (stone forum 3fa2ef3dd3, 5c9af7843f), Stone owns where
+/// the cache lives; stone-media decides what to fetch and release.
+///
+/// - get {sha3, url, size}: start or join a background HTTPS transfer,
+///   outside wasm memory; the file is published only after a 2xx answer,
+///   the exact size and the SHA3-256 match. Adds the caller's reference.
+/// - status {sha3}: {state, received, size, message}, state cached |
+///   fetching | failed | absent.
+/// - read {sha3, offset, length <= 1 MiB}: verified bytes as base64, short
+///   at EOF; not_cached otherwise.
+/// - drop {sha3}: releases the caller's reference; the file goes with the
+///   last one, and a transfer in flight can't restore it.
+/// - query {sha3, sql}: Stone's proposed addition (ollama 447ab724bb):
+///   read-only SQL on a cached SQLite file such as MBTiles ("in general, we
+///   like sqlite as we already have a strong dependency on it"); blobs come
+///   back as text, so ask for hex(tile_data).
+///
+/// An app sees the files it holds a reference to, and, by an explicit grant,
+/// another app's (status, read, query and play only). get and drop need the
+/// verified action: a POST from the app's own page (Context.writable).
+enum HostCache {
+    static let readLimit: Int64 = 1 << 20
+    /// Budgets (to be pinned with OCX before migration, wasm-host.md).
+    static let entryLimit: Int64 = 512 << 20
+    /// 16 GiB in all: the maintainer's choice, Dec 11.
+    static let storageLimit: Int64 = 16 << 30
+    static let transferSeconds: TimeInterval = 30 * 60
+    static let failureLimit = 100
+
+    /// Read grants: app -> apps whose cached files it may read without
+    /// holding its own reference (ollama af92b331e9). Airport Game reads
+    /// Stone Media's (app `media`) map data. Any app may also get the same
+    /// file itself, which joins or reuses the one verified copy: the
+    /// maintainer, Dec 11, on Airport Game: "Why shouldn't it be able to
+    /// trigger fetches?"
+    static let readGrants: [String: Set<String>] = ["airport-game": ["media"]]
+
+    private static let lock = NSLock()
+    private static var tasks: [String: (task: URLSessionDownloadTask, size: Int64, watch: NSKeyValueObservation)] = [:]
+    private static var failed: [String: (message: String, size: Int64)] = [:]
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil
+        configuration.timeoutIntervalForRequest = 60
+        configuration.timeoutIntervalForResource = transferSeconds
+        return URLSession(configuration: configuration, delegate: Redirects(), delegateQueue: nil)
+    }()
+
+    static var directory: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("StoneCache", isDirectory: true)
+    }
+    static var objects: URL { directory.appendingPathComponent("objects", isDirectory: true) }
+    static var refs: URL { directory.appendingPathComponent("refs", isDirectory: true) }
+    /// Hard links named sha3.EXT for the player, which judges a local file
+    /// by its extension; drop of the last reference removes them.
+    static var playDirectory: URL { directory.appendingPathComponent("play", isDirectory: true) }
+
+    static func file(_ sha3: String) -> URL { objects.appendingPathComponent(sha3) }
+
+    static func size(_ sha3: String) -> Int64? {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: file(sha3).path)
+        return (attributes?[.size] as? NSNumber)?.int64Value
+    }
+
+    static func isKey(_ text: String) -> Bool {
+        text.count == 64 && text.allSatisfy { "0123456789abcdef".contains($0) }
+    }
+
+    /// An app's name as a folder name; empty (no cache) when it has none.
+    private static func owner(_ app: String) -> String {
+        app.allSatisfy({ $0.isASCII && ($0.isLowercase || $0.isNumber || $0 == "-") }) ? app : ""
+    }
+
+    private static func ref(_ app: String, _ sha3: String) -> URL {
+        refs.appendingPathComponent(app, isDirectory: true).appendingPathComponent(sha3)
+    }
+
+    private static func holders(_ sha3: String) -> [String] {
+        let apps = (try? FileManager.default.contentsOfDirectory(atPath: refs.path)) ?? []
+        return apps.filter { FileManager.default.fileExists(atPath: ref($0, sha3).path) }
+    }
+
+    /// Whether app may see sha3: its own reference, or a granted app's.
+    static func visible(_ app: String, _ sha3: String) -> Bool {
+        let app = owner(app)
+        guard !app.isEmpty else { return false }
+        if FileManager.default.fileExists(atPath: ref(app, sha3).path) { return true }
+        let granted = readGrants[app] ?? []
+        return holders(sha3).contains { granted.contains($0) }
+    }
+
+    private static let fieldsAllowed: [String: Set<String>] = [
+        "get": ["operation", "sha3", "url", "size"], "status": ["operation", "sha3"],
+        "read": ["operation", "sha3", "offset", "length"], "drop": ["operation", "sha3"],
+        "query": ["operation", "sha3", "sql"],
+    ]
+
+    /// A nonnegative whole JSON number (not a boolean), or nil.
+    private static func whole(_ value: Any?) -> Int64? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        let int = number.int64Value
+        return int >= 0 && number.doubleValue == Double(int) ? int : nil
+    }
+
+    static func answer(_ fields: [String: Any], _ host: PluginHost.Context) -> [String: Any] {
+        guard let operation = fields["operation"] as? String, let allowed = fieldsAllowed[operation] else {
+            return HostV1.error("invalid", "cache needs an operation: get, status, read, drop or query")
+        }
+        if let extra = fields.keys.first(where: { !allowed.contains($0) }) {
+            return HostV1.error("invalid", "cache \(operation) takes no field \(extra)")
+        }
+        guard let sha3 = fields["sha3"] as? String, isKey(sha3) else {
+            return HostV1.error("invalid", "cache needs sha3, 64 lowercase hex digits")
+        }
+        let app = owner(host.app)
+        guard !app.isEmpty else { return HostV1.error("denied", "this app has no cache") }
+        switch operation {
+        case "get":
+            guard host.writable else { return HostV1.error("denied", "get needs a POST from the app's own page") }
+            guard let text = fields["url"] as? String, let size = whole(fields["size"]) else {
+                return HostV1.error("invalid", "get needs url and size")
+            }
+            return get(sha3, text, size, app)
+        case "drop":
+            guard host.writable else { return HostV1.error("denied", "drop needs a POST from the app's own page") }
+            return drop(sha3, app)
+        default:
+            guard visible(app, sha3) else {
+                return operation == "status" ? absent : HostV1.error("not_cached", "\(sha3) isn't in this app's cache")
+            }
+            switch operation {
+            case "status": return status(sha3)
+            case "read":
+                guard let offset = whole(fields["offset"]), let length = whole(fields["length"]) else {
+                    return HostV1.error("invalid", "read needs offset and length, whole numbers")
+                }
+                return read(sha3, offset, length)
+            default:
+                guard let sql = fields["sql"] as? String, !sql.isEmpty else { return HostV1.error("invalid", "query needs sql") }
+                return query(sha3, sql)
+            }
+        }
+    }
+
+    static let absent: [String: Any] = ["state": "absent", "received": 0, "size": NSNull(), "message": NSNull()]
+
+    static func status(_ sha3: String) -> [String: Any] {
+        if let size = size(sha3) { return ["state": "cached", "received": size, "size": size, "message": NSNull()] }
+        lock.lock()
+        defer { lock.unlock() }
+        if let fetching = tasks[sha3] {
+            return ["state": "fetching", "received": max(0, fetching.task.countOfBytesReceived),
+                    "size": fetching.size, "message": NSNull()]
+        }
+        if let failure = failed[sha3] {
+            return ["state": "failed", "received": 0, "size": failure.size, "message": failure.message]
+        }
+        return absent
+    }
+
+    /// Fetch's destination rules (wasm-host.md#fetch): HTTPS, no
+    /// credentials or fragment, no local, private or special-use address.
+    /// Checked on the address as written, here and at each redirect. An IPv4
+    /// address in any spelling the resolver takes (127.1, 2130706433,
+    /// 0x7f.0.0.1, octal) is judged by its value; IPv6 literals and dotless
+    /// names are refused. The address a name resolves to isn't checked yet
+    /// (Stone's fetch doesn't either).
+    static func allowed(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil, url.fragment == nil,
+              var host = url.host?.lowercased(), !host.isEmpty else { return false }
+        while host.hasSuffix(".") { host.removeLast() }
+        if host.contains(":") || host.hasPrefix("[") || !host.contains(".") { return false }
+        if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local") || host.hasSuffix(".internal") {
+            return false
+        }
+        var address = in_addr()
+        if inet_aton(host, &address) != 0 {
+            let v = UInt32(bigEndian: address.s_addr)
+            let a = v >> 24, b = (v >> 16) & 0xff, c = (v >> 8) & 0xff
+            let refused = a == 0 || a == 10 || a == 127 || a >= 224
+                || (a == 169 && b == 254) || (a == 172 && (16...31).contains(b)) || (a == 192 && b == 168)
+                || (a == 100 && (64...127).contains(b)) || (a == 198 && (18...19).contains(b))
+                || (a == 192 && b == 0 && (c == 0 || c == 2)) || (a == 198 && b == 51 && c == 100)
+                || (a == 203 && b == 0 && c == 113)
+            return !refused
+        }
+        return true
+    }
+    final class Redirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            let hops = (task.taskDescription.flatMap(Int.init) ?? 0) + 1
+            task.taskDescription = String(hops)
+            if hops <= 3, let url = request.url, HostCache.allowed(url) {
+                completionHandler(request)
+            } else {
+                completionHandler(nil) // ends at the redirect: not 2xx, so not kept
+            }
+        }
+    }
+
+    static func get(_ sha3: String, _ text: String, _ size: Int64, _ app: String) -> [String: Any] {
+        guard let url = URL(string: text) else { return HostV1.error("invalid", "url isn't an address") }
+        guard allowed(url) else { return HostV1.error("denied", "the cache fetches only public HTTPS addresses") }
+        guard size <= entryLimit else { return HostV1.error("limit", "a cached file is at most \(entryLimit) bytes") }
+        lock.lock()
+        defer { lock.unlock() }
+        if let have = self.size(sha3) {
+            guard have == size else { return HostV1.error("invalid", "\(sha3) is cached with size \(have)") }
+            addRef(app, sha3)
+            return ["state": "cached", "received": have, "size": have]
+        }
+        if let fetching = tasks[sha3] {
+            guard fetching.size == size else { return HostV1.error("invalid", "\(sha3) is being fetched with size \(fetching.size)") }
+            addRef(app, sha3)
+            return ["state": "fetching", "received": max(0, fetching.task.countOfBytesReceived), "size": size]
+        }
+        let pending = tasks.values.reduce(Int64(0)) { $0 + $1.size }
+        guard used() + pending + size <= storageLimit else {
+            return HostV1.error("limit", "the cache holds at most \(storageLimit) bytes")
+        }
+        var request = URLRequest(url: url)
+        request.httpShouldHandleCookies = false
+        var mine = -1 // this task's identifier, set below before it runs
+        let task = session.downloadTask(with: request) { location, response, error in
+            // The downloaded file is removed when this returns: check it now,
+            // outside the lock (hashing a large file takes a while)...
+            let outcome = check(sha3, size, location, response, error)
+            lock.lock()
+            defer { lock.unlock() }
+            // ...then publish only if this transfer is still the current one
+            // and someone still holds a reference (drop can't be undone).
+            guard let current = tasks[sha3], current.task.taskIdentifier == mine else { return }
+            current.watch.invalidate()
+            tasks[sha3] = nil
+            var why = outcome
+            if current.task.countOfBytesReceived > size { why = "it sent more than \(size) bytes" }
+            if why == nil {
+                if holders(sha3).isEmpty { return }
+                why = publish(sha3, location)
+            }
+            if let why {
+                if failed.count >= failureLimit, let oldest = failed.keys.first { failed[oldest] = nil }
+                failed[sha3] = (why, size)
+                HangLog.appFault("cache get failed", "The host cache didn't keep \(text): \(why)")
+            }
+        }
+        mine = task.taskIdentifier
+        // Stop a transfer as soon as it passes the size its record gives.
+        let watch = task.observe(\.countOfBytesReceived) { observed, _ in
+            if observed.countOfBytesReceived > size { observed.cancel() }
+        }
+        tasks[sha3] = (task, size, watch)
+        failed[sha3] = nil
+        addRef(app, sha3)
+        task.resume()
+        return ["state": "fetching", "received": 0, "size": size]
+    }
+
+    /// Bytes held by verified files.
+    private static func used() -> Int64 {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: objects.path)) ?? []
+        return names.reduce(Int64(0)) { $0 + (size($1) ?? 0) }
+    }
+
+    private static func addRef(_ app: String, _ sha3: String) {
+        let marker = ref(app, sha3)
+        try? FileManager.default.createDirectory(at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: marker.path, contents: Data())
+    }
+
+    /// nil when the download is a 2xx answer of exactly size bytes whose
+    /// SHA3-256 is sha3; otherwise why not.
+    private static func check(_ sha3: String, _ size: Int64, _ location: URL?, _ response: URLResponse?, _ error: Error?) -> String? {
+        if let error { return error.localizedDescription }
+        guard let location else { return "no file came back" }
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) { return "HTTP \(http.statusCode)" }
+        let attributes = try? FileManager.default.attributesOfItem(atPath: location.path)
+        let got = (attributes?[.size] as? NSNumber)?.int64Value ?? -1
+        guard got == size else { return "it is \(got) bytes, not \(size)" }
+        var hex = [CChar](repeating: 0, count: 65)
+        guard stone_fossil_sha3_file(location.path, &hex) == 0 else { return "couldn't read the download" }
+        let digest = String(cString: hex)
+        guard digest == sha3 else { return "its SHA3-256 is \(digest), not the one asked for" }
+        return nil
+    }
+
+    /// Moves a checked download into place, atomically (a rename in the
+    /// same folder tree). Under the lock.
+    private static func publish(_ sha3: String, _ location: URL?) -> String? {
+        guard let location else { return "no file came back" }
+        do {
+            try FileManager.default.createDirectory(at: objects, withIntermediateDirectories: true)
+            let staged = directory.appendingPathComponent("staged-\(sha3)")
+            try? FileManager.default.removeItem(at: staged)
+            try FileManager.default.moveItem(at: location, to: staged)
+            if FileManager.default.fileExists(atPath: file(sha3).path) {
+                _ = try FileManager.default.replaceItemAt(file(sha3), withItemAt: staged)
+            } else {
+                try FileManager.default.moveItem(at: staged, to: file(sha3))
+            }
+        } catch {
+            return "couldn't keep it: \(error.localizedDescription)"
+        }
+        return nil
+    }
+
+    static func read(_ sha3: String, _ offset: Int64, _ length: Int64) -> [String: Any] {
+        guard length <= readLimit else { return HostV1.error("limit", "length is at most \(readLimit)") }
+        guard let total = size(sha3) else { return HostV1.error("not_cached", "\(sha3) isn't in the cache") }
+        let count = max(0, min(length, total - offset))
+        if count == 0 { return ["data": "", "length": 0] }
+        do {
+            let handle = try FileHandle(forReadingFrom: file(sha3))
+            defer { try? handle.close() }
+            try handle.seek(toOffset: UInt64(offset))
+            let data = try handle.read(upToCount: Int(count)) ?? Data()
+            return ["data": data.base64EncodedString(), "length": data.count]
+        } catch {
+            return HostV1.error("not_cached", "\(sha3): \(error.localizedDescription)")
+        }
+    }
+
+    /// Read-only SQL on the cached file: the bridge refuses ATTACH and any
+    /// statement that writes (VACUUM INTO included).
+    static func query(_ sha3: String, _ sql: String) -> [String: Any] {
+        guard size(sha3) != nil else { return HostV1.error("not_cached", "\(sha3) isn't in the cache") }
+        switch FossilQuery.read(file(sha3).path, sql) {
+        case .success(let rows): return ["rows": rows]
+        case .failure(let failure): return HostV1.error("failed", failure.message)
+        }
+    }
+
+    static func drop(_ sha3: String, _ app: String) -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        try? FileManager.default.removeItem(at: ref(app, sha3))
+        if holders(sha3).isEmpty {
+            if let fetching = tasks.removeValue(forKey: sha3) {
+                fetching.watch.invalidate()
+                fetching.task.cancel()
+            }
+            failed[sha3] = nil
+            try? FileManager.default.removeItem(at: file(sha3))
+            let links = (try? FileManager.default.contentsOfDirectory(atPath: playDirectory.path)) ?? []
+            for link in links where link.hasPrefix(sha3 + ".") {
+                try? FileManager.default.removeItem(at: playDirectory.appendingPathComponent(link))
+            }
+        }
+        return ["state": "absent"]
+    }
+
+    /// A playable file URL for sha3 when app may see it and it is cached;
+    /// the record's name, else its MIME type, gives the extension.
+    static func playable(_ sha3: String, app: String, name: String, type: String) -> URL? {
+        guard isKey(sha3), visible(app, sha3), size(sha3) != nil else { return nil }
+        var ext = (name as NSString).pathExtension.lowercased()
+        if ext.isEmpty || !ext.allSatisfy({ $0.isLetter || $0.isNumber }) {
+            ext = UTType(mimeType: type)?.preferredFilenameExtension ?? "mp3"
+        }
+        let link = playDirectory.appendingPathComponent("\(sha3).\(ext)")
+        if !FileManager.default.fileExists(atPath: link.path) {
+            try? FileManager.default.createDirectory(at: playDirectory, withIntermediateDirectories: true)
+            do { try FileManager.default.linkItem(at: file(sha3), to: link) } catch { return nil }
+        }
+        return link
     }
 }

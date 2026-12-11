@@ -170,6 +170,66 @@ int main(int argc, char **argv) {
         free(out);
     }
 
+    /* 6b. An app's SQL only reads its one file (host-cache review: a
+     * read-only connection still runs VACUUM INTO, writing a new file). */
+    {
+        char target[4096];
+        snprintf(target, sizeof(target), "%s/vacuum-into.db", workdir);
+        unlink(target);
+        char sql[4300];
+        snprintf(sql, sizeof(sql), "VACUUM INTO '%s'", target);
+        char *out = NULL, *why = NULL;
+        int rc = stone_fossil_query_why(repo_path, sql, &out, &why);
+        expect_eq_int("app query, VACUUM INTO: refused", rc != 0, 1);
+        expect_eq_int("app query, VACUUM INTO: no file written", access(target, F_OK) != 0, 1);
+        printf("      (%s)\n", why ? why : "(null)");
+        free(why); why = NULL;
+        rc = stone_fossil_query_why(repo_path, "ATTACH 'x.db' AS x", &out, &why);
+        expect_eq_int("app query, ATTACH: refused", rc != 0, 1);
+        free(why); why = NULL;
+        rc = stone_fossil_query_why(repo_path, "INSERT INTO config VALUES('x','y',0)", &out, &why);
+        expect_eq_int("app query, INSERT: refused", rc != 0, 1);
+        free(why); why = NULL;
+        rc = stone_fossil_query_shell(repo_path, sql, "list", &out);
+        expect_eq_int("app fossil sql, VACUUM INTO: refused", rc != 0, 1);
+        expect_eq_int("app fossil sql, VACUUM INTO: no file written", access(target, F_OK) != 0, 1);
+        printf("      (%s)\n", out ? out : "(null)");
+        free(out); out = NULL;
+        rc = stone_fossil_query_shell(repo_path, "SELECT 1; SELECT 2", "list", &out);
+        expect_eq_int("app fossil sql, reads still answer", rc, 0);
+        free(out);
+    }
+
+    /* 7. stone_fossil_sha3_file, which the host cache checks downloads with
+     * (stone run 92e392368a): FIPS 202 SHA3-256 vectors, and a file larger
+     * than one 64 KiB read. */
+    {
+        char path[4096], hex[65];
+        snprintf(path, sizeof(path), "%s/sha3-XXXXXX", workdir);
+        int fd = mkstemp(path);
+        if (fd < 0) { perror("mkstemp"); return 2; }
+        int rc = stone_fossil_sha3_file(path, hex);
+        expect_eq_int("sha3 of an empty file: rc", rc, 0);
+        expect_eq_str("sha3 of an empty file", hex,
+                      "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a");
+        if (write(fd, "abc", 3) != 3) return 2;
+        rc = stone_fossil_sha3_file(path, hex);
+        expect_eq_str("sha3 of \"abc\"", hex,
+                      "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532");
+        /* "a" one million times, the standard long-message vector. */
+        if (ftruncate(fd, 0) != 0 || lseek(fd, 0, SEEK_SET) != 0) return 2;
+        char a[1000];
+        memset(a, 'a', sizeof a);
+        for (int i = 0; i < 1000; i++) if (write(fd, a, sizeof a) != (ssize_t)sizeof a) return 2;
+        rc = stone_fossil_sha3_file(path, hex);
+        expect_eq_str("sha3 of a million \"a\"", hex,
+                      "5c8875ae474a3634ba4fd55ec85bffd661f32aca75c6d699d0cdcb6c115891c1");
+        close(fd);
+        unlink(path);
+        rc = stone_fossil_sha3_file(path, hex);
+        expect_eq_int("sha3 of a missing file: rc is nonzero", rc != 0, 1);
+    }
+
     if (failures == 0) {
         printf("\nALL PASS\n");
         return 0;

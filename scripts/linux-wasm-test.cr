@@ -50,8 +50,13 @@ bytes_module = "#{WORK}/stone-wasm-bytes.wasm"
 abort "compile failed: stone-wasm-bytes.c" unless Process.run("clang", ["--target=wasm32", "-nostdlib", "-O2",
   "-Wl,--export=_start", "-Wl,--allow-undefined", "scripts/stone-wasm-bytes.c", "-o", bytes_module],
   output: STDOUT, error: STDERR).success?
+# And a module that calls ocx_host_v1 `cache` (the host cache, stone run 92e392368a).
+cache_module = "#{WORK}/stone-wasm-cache.wasm"
+abort "compile failed: stone-wasm-cache.c" unless Process.run("clang", ["--target=wasm32", "-nostdlib", "-O2",
+  "-Wl,--export=_start", "-Wl,--allow-undefined", "scripts/stone-wasm-cache.c", "-o", cache_module],
+  output: STDOUT, error: STDERR).success?
 driver("linux-wasm-bytes-driver", objects, flags)
-bytes_ok = Process.run("#{WORK}/linux-wasm-bytes-driver", [bytes_module], output: STDOUT, error: STDERR).success?
+bytes_ok = Process.run("#{WORK}/linux-wasm-bytes-driver", [bytes_module, cache_module], output: STDOUT, error: STDERR).success?
 puts bytes_ok ? "linux-wasm-bytes-test: PASS" : "linux-wasm-bytes-test: FAIL"
 exit 1 unless bytes_ok
 
