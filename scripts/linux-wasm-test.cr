@@ -4,14 +4,22 @@
 #   crystal run scripts/linux-wasm-test.cr
 WAMR = "vendor/wasm-micro-runtime-WAMR-2.4.4"
 WORK = "build/wamr-test"
+# The host's processor: WAMR's native-call code and target differ by it.
+{% if flag?(:aarch64) %}
+  TARGET = "-DBUILD_TARGET_AARCH64"
+  NATIVE = "aarch64"
+{% else %}
+  TARGET = "-DBUILD_TARGET_X86_64"
+  NATIVE = "em64"
+{% end %}
 abort "WAMR missing: run scripts/fetch-wamr.sh" unless Dir.exists?(WAMR)
 Dir.mkdir_p(WORK)
 
 flags = File.read("scripts/wamr-flags.txt").gsub("PLATFORM", "linux").split
 flags = flags.map { |f| f.starts_with?("-I") ? "-I#{WAMR}/#{f[2..]}" : f }
-flags += ["-DBH_PLATFORM_LINUX", "-DBUILD_TARGET_X86_64", "-D_GNU_SOURCE", "-DWASM_HAVE_MREMAP=1", "-Os", "-w"]
+flags += ["-DBH_PLATFORM_LINUX", TARGET, "-D_GNU_SOURCE", "-DWASM_HAVE_MREMAP=1", "-Os", "-w"]
 sources = File.read_lines("scripts/wamr-sources.txt").reject { |l| l.blank? || l.starts_with?("#") || l.starts_with?("darwin:") }
-sources = sources.map { |s| "#{WAMR}/#{s.gsub("PLATFORM", "linux").gsub("ARCH", "em64")}" }
+sources = sources.map { |s| "#{WAMR}/#{s.gsub("PLATFORM", "linux").gsub("ARCH", NATIVE)}" }
 sources += ["ios/FossilBridge/StoneWasm.c"]
 
 objects = sources.map do |src|
@@ -35,6 +43,17 @@ ok = status.success? && text.scan("exit 0").size == 3 &&
      text.scan("Content-Type: text/html\r\n\r\n").size == 3 && text.includes?("WebAssembly runs in Stone")
 puts ok ? "linux-wasm-test: PASS" : "linux-wasm-test: FAIL"
 exit 1 unless ok
+
+# A binary page comes back whole (stone run 92e392368a: the Lab's
+# compiler.wasm, "\0asm" first, reached the page empty).
+bytes_module = "#{WORK}/stone-wasm-bytes.wasm"
+abort "compile failed: stone-wasm-bytes.c" unless Process.run("clang", ["--target=wasm32", "-nostdlib", "-O2",
+  "-Wl,--export=_start", "-Wl,--allow-undefined", "scripts/stone-wasm-bytes.c", "-o", bytes_module],
+  output: STDOUT, error: STDERR).success?
+driver("linux-wasm-bytes-driver", objects, flags)
+bytes_ok = Process.run("#{WORK}/linux-wasm-bytes-driver", [bytes_module], output: STDOUT, error: STDERR).success?
+puts bytes_ok ? "linux-wasm-bytes-test: PASS" : "linux-wasm-bytes-test: FAIL"
+exit 1 unless bytes_ok
 
 # With a plugin and a feed (crystal run scripts/linux-wasm-test.cr -- PLUGIN.wasm FEED),
 # also run the plugin with stand-in answers to its imports: GET, then a POST

@@ -93,7 +93,7 @@ static int stone_wasm_temp(void) {
 }
 
 /* The whole file behind fd, NUL-terminated. */
-static char *stone_wasm_slurp(int fd) {
+static char *stone_wasm_slurp(int fd, unsigned int *out_len) {
     off_t size = lseek(fd, 0, SEEK_END);
     if (size < 0) size = 0;
     char *text = malloc((size_t)size + 1);
@@ -106,6 +106,7 @@ static char *stone_wasm_slurp(int fd) {
         have += (size_t)n;
     }
     text[have] = 0;
+    if (out_len) *out_len = (unsigned int)have;
     return text;
 }
 
@@ -127,6 +128,15 @@ int stone_wasm_run_hosted(const unsigned char *module, unsigned int size,
                           const char *input, unsigned int input_len,
                           stone_wasm_host_fn host, void *context,
                           char **out_text, char **err_text) {
+    return stone_wasm_run_hosted_len(module, size, env, envc, input, input_len, host, context,
+                                     out_text, NULL, err_text);
+}
+
+int stone_wasm_run_hosted_len(const unsigned char *module, unsigned int size,
+                              const char *const env[], int envc,
+                              const char *input, unsigned int input_len,
+                              stone_wasm_host_fn host, void *context,
+                              char **out_text, unsigned int *out_len, char **err_text) {
     char error[256] = "";
     int code = -1;
     int in_fd = -1, out_fd = -1, err_fd = -1;
@@ -134,6 +144,7 @@ int stone_wasm_run_hosted(const unsigned char *module, unsigned int size,
     wasm_module_t loaded = NULL;
     wasm_module_inst_t instance = NULL;
     *out_text = NULL;
+    if (out_len) *out_len = 0;
     *err_text = NULL;
 
     pthread_mutex_lock(&stone_wasm_lock);
@@ -205,11 +216,11 @@ done:
     if (instance) wasm_runtime_deinstantiate(instance);
     if (loaded) wasm_runtime_unload(loaded);
     free(bytes);
-    if (out_fd >= 0) *out_text = stone_wasm_slurp(out_fd);
+    if (out_fd >= 0) *out_text = stone_wasm_slurp(out_fd, out_len);
     /* What the module wrote to stderr comes first, then the trap or load
      * error: a module often says why just before it traps (ocx-console
      * forum 8cde6f1077: only "Exception: unreachable" reached the page). */
-    char *said = err_fd >= 0 ? stone_wasm_slurp(err_fd) : NULL;
+    char *said = err_fd >= 0 ? stone_wasm_slurp(err_fd, NULL) : NULL;
     if (error[0]) {
         size_t n = said ? strlen(said) : 0;
         while (n > 0 && (said[n - 1] == '\n' || said[n - 1] == '\r' || said[n - 1] == ' ')) said[--n] = '\0';

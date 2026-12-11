@@ -175,7 +175,7 @@ final class PluginSchemeHandler: NSObject, WKURLSchemeHandler, ObservableObject 
             let (status, headers, page) = Self.response(result, json: fetched, request: "\(method) \(url.path)")
             if status >= 500 {
                 // The page may show only the status; the Hang Log keeps why.
-                let failed = result.code != 0 || result.output.isEmpty
+                let failed = result.code != 0 || result.bytes.isEmpty
                 let text = failed
                     ? Self.failure(result, request: "\(method) \(url.path)")
                     : "An app's page \(method) \(url.path) answered \(status): " + String(decoding: page.prefix(300), as: UTF8.self)
@@ -251,7 +251,7 @@ final class PluginSchemeHandler: NSObject, WKURLSchemeHandler, ObservableObject 
     /// it can't parse left only "Couldn't post the message." (ocx-console
     /// forum 8cde6f1077).
     static func response(_ result: WasmRunner.Result, json: Bool = false, request: String = "") -> (Int, [String: String], Data) {
-        let output = result.output
+        let output = result.bytes
         guard result.code == 0, !output.isEmpty else {
             let why = failure(result, request: request)
             if json {
@@ -264,12 +264,15 @@ final class PluginSchemeHandler: NSObject, WKURLSchemeHandler, ObservableObject 
         }
         var status = 200
         var headers: [String: String] = [:]
+        // Split as bytes, not text: the page may be binary (the Lab's
+        // compiler.wasm, images, fonts), and as a String it was cut at its
+        // first zero byte and its other bytes changed (stone run 92e392368a).
         var head = ""
         var page = output
         for separator in ["\r\n\r\n", "\n\n"] {
-            if let range = output.range(of: separator) {
-                head = String(output[..<range.lowerBound])
-                page = String(output[range.upperBound...])
+            if let range = output.range(of: Data(separator.utf8)) {
+                head = String(decoding: output[..<range.lowerBound], as: UTF8.self)
+                page = Data(output[range.upperBound...])
                 break
             }
         }
@@ -283,9 +286,8 @@ final class PluginSchemeHandler: NSObject, WKURLSchemeHandler, ObservableObject 
                 headers[key] = value
             }
         }
-        let data = Data(page.utf8)
-        headers["Content-Length"] = String(data.count)
-        return (status, headers, data)
+        headers["Content-Length"] = String(page.count)
+        return (status, headers, page)
     }
 }
 

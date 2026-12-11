@@ -41,6 +41,16 @@ int stone_wasm_run_hosted(const unsigned char *module, unsigned int size,
                           stone_wasm_host_fn host, void *context,
                           char **out_text, char **err_text);
 
+/* As stone_wasm_run_hosted, also setting *out_len to the number of bytes
+ * the module wrote to stdout, which may hold zero bytes: an app's page can
+ * be binary (the Console's Lab serves compiler.wasm, which starts "\0asm").
+ * *out_text still ends with a NUL after those bytes. */
+int stone_wasm_run_hosted_len(const unsigned char *module, unsigned int size,
+                              const char *const env[], int envc,
+                              const char *input, unsigned int input_len,
+                              stone_wasm_host_fn host, void *context,
+                              char **out_text, unsigned int *out_len, char **err_text);
+
 /* The test module shipped in the app (StoneWasmHello.h): it writes a small
  * CGI response. Sets *size; the bytes are static. */
 const unsigned char *stone_wasm_hello_module(unsigned int *size);

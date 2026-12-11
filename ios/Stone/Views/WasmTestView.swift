@@ -8,6 +8,17 @@ enum WasmRunner {
         let code: Int32
         let output: String
         let error: String
+        /// What the module wrote, byte for byte: a page may be binary (the
+        /// Lab's compiler.wasm starts "\0asm"), which `output`, as text,
+        /// can't carry. PluginSchemeHandler.response serves these.
+        let bytes: Data
+
+        init(code: Int32, output: String, error: String, bytes: Data? = nil) {
+            self.code = code
+            self.output = output
+            self.error = error
+            self.bytes = bytes ?? Data(output.utf8)
+        }
 
         /// The page: the output after its CGI headers.
         var body: String {
@@ -33,20 +44,22 @@ enum WasmRunner {
         defer { strings.forEach { free($0) } }
         let pointers: [UnsafePointer<CChar>?] = strings.map { $0.map { UnsafePointer($0) } }
         var out: UnsafeMutablePointer<CChar>?
+        var outLength: UInt32 = 0
         var err: UnsafeMutablePointer<CChar>?
         let code = module.withUnsafeBufferPointer { moduleBytes in
             pointers.withUnsafeBufferPointer { envp in
                 input.withCString { inputChars in
-                    stone_wasm_run_hosted(moduleBytes.baseAddress, UInt32(module.count), envp.baseAddress, Int32(env.count),
-                                          inputChars, UInt32(input.utf8.count), host, context, &out, &err)
+                    stone_wasm_run_hosted_len(moduleBytes.baseAddress, UInt32(module.count), envp.baseAddress, Int32(env.count),
+                                              inputChars, UInt32(input.utf8.count), host, context, &out, &outLength, &err)
                 }
             }
         }
+        let bytes = out.map { Data(bytes: $0, count: Int(outLength)) } ?? Data()
         let output = out.map { String(cString: $0) } ?? ""
         let error = err.map { String(cString: $0) } ?? ""
         free(out)
         free(err)
-        return Result(code: code, output: output, error: error)
+        return Result(code: code, output: output, error: error, bytes: bytes)
     }
 }
 
