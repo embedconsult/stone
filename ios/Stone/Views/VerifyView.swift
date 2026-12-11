@@ -324,6 +324,7 @@ struct VerifyView: View {
         session.auto.append(failedFetchSaysWhy())
         session.auto.append(binaryPageWhole())
         session.auto.append(await labWorkerRuns())
+        session.auto.append(await appMenuHook())
         session.auto.append(await hostCacheChecks())
         session.auto.append(await hostV1FetchChecks())
         session.auto.append(await appFossilAllowed())
@@ -716,6 +717,18 @@ struct VerifyView: View {
         var outcome = VerifyOutcome(name: "An app's page can start a Worker that fetches and runs wasm, and import a module, as the Lab does")
         let said = await LabWorkerProbe.run(seconds: 20)
         outcome.passed = said == LabWorkerProbe.expected
+        outcome.detail = said
+        return outcome
+    }
+
+    /// A full-screen app's way out (Jason, ocx-console ce5ff357ec): the page
+    /// calls window.stone.menu() from an entry it labels itself, and Stone
+    /// opens the app's menu. The page first tries to replace window.stone;
+    /// the check passes only if Stone's own menu() still opens the menu.
+    private func appMenuHook() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "An app's page can open its menu with window.stone.menu(), and can't replace it")
+        let said = await AppMenuProbe.run(seconds: 15)
+        outcome.passed = said == AppMenuProbe.expected
         outcome.detail = said
         return outcome
     }
@@ -1284,11 +1297,7 @@ final class LabWorkerProbe: NSObject, WKScriptMessageHandler, WKNavigationDelega
         // for a reason that isn't Stone's.
         view.alpha = 0.01
         view.isUserInteractionEnabled = false
-        let window = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap(\.windows)
-            .first(where: \.isKeyWindow)
-        window?.addSubview(view)
+        probeWindow()?.addSubview(view)
         view.load(URLRequest(url: PluginSchemeHandler.start))
         let end = Date().addingTimeInterval(seconds)
         while answer == nil && Date() < end {
@@ -1311,5 +1320,73 @@ final class LabWorkerProbe: NSObject, WKScriptMessageHandler, WKNavigationDelega
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         if answer == nil { answer = "page failed to load: \(error.localizedDescription)" }
+    }
+}
+
+/// The key window, where Verify's probes put their nearly invisible web
+/// views so iOS keeps their pages running.
+@MainActor
+private func probeWindow() -> UIWindow? {
+    UIApplication.shared.connectedScenes
+        .compactMap { $0 as? UIWindowScene }
+        .flatMap(\.windows)
+        .first(where: \.isKeyWindow)
+}
+
+/// Loads a page through PluginSchemeHandler with an app's AppChrome, as
+/// PluginWebView does, and reports whether the page's window.stone.menu()
+/// opened the menu (VerifyView.appMenuHook).
+@MainActor
+final class AppMenuProbe: NSObject, WKScriptMessageHandler {
+    nonisolated static let expected = "menu opened"
+    private var said: String?
+
+    static let page = """
+        <!doctype html><meta charset="utf-8"><title>Menu probe</title><script>
+        try { window.stone = {menu() {}}; } catch (e) {}
+        try { window.stone.menu(); }
+        catch (e) { window.webkit.messageHandlers.probe.postMessage("no menu(): " + e.message); }
+        </script>
+        """
+
+    static func run(seconds: Double) async -> String {
+        let probe = AppMenuProbe()
+        return await probe.load(seconds: seconds)
+    }
+
+    private func load(seconds: Double) async -> String {
+        let chrome = AppChrome()
+        let handler = PluginSchemeHandler(module: [], context: PluginHost.Context(home: nil, others: []),
+                                          runner: { _, _, _, _, _, _ in AppMenuProbe.output() })
+        let configuration = WKWebViewConfiguration()
+        configuration.setURLSchemeHandler(handler, forURLScheme: PluginSchemeHandler.scheme)
+        chrome.install(on: configuration)
+        configuration.userContentController.add(self, name: "probe")
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: configuration)
+        chrome.attach(to: view)
+        view.alpha = 0.01
+        view.isUserInteractionEnabled = false
+        probeWindow()?.addSubview(view)
+        view.load(URLRequest(url: PluginSchemeHandler.start))
+        let end = Date().addingTimeInterval(seconds)
+        while !chrome.menuShown && said == nil && Date() < end {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        view.stopLoading()
+        view.removeFromSuperview()
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "probe")
+        view.configuration.userContentController.removeScriptMessageHandler(forName: AppChrome.messageName)
+        if chrome.menuShown { return Self.expected }
+        return said ?? "the menu didn't open in \(Int(seconds)) s"
+    }
+
+    static func output() -> WasmRunner.Result {
+        var out = Data("Status: 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n".utf8)
+        out.append(Data(page.utf8))
+        return WasmRunner.Result(code: 0, output: "", error: "", bytes: out)
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        if said == nil { said = "\(message.body)" }
     }
 }

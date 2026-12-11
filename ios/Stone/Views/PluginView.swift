@@ -12,22 +12,45 @@ struct PluginView: View {
     /// The repository this view told ChatCache about, to tell it again on
     /// closing.
     @State private var watching: UUID?
+    /// The app's menu (AppChrome): opened by the page's window.stone.menu()
+    /// or a swipe in from the right edge.
+    @StateObject private var chrome = AppChrome()
+    /// Close the app once its menu has gone away.
+    @State private var closing = false
+    @Environment(\.dismiss) private var dismiss
 
+    // The app has the whole screen (Jason, ocx-console ce5ff357ec, option 1
+    // of stone 0342263111): no title bar or Now Playing bar of Stone's. The
+    // page draws under the status bar and home indicator if it sets
+    // viewport-fit=cover, and the keyboard's area is still kept clear.
     var body: some View {
         Group {
             if let handler {
-                PluginWebView(handler: handler)
+                PluginWebView(handler: handler, chrome: chrome)
+                    .ignoresSafeArea(.container)
                     .overlay { WaitingNotice(handler: handler, title: app.title) }
             } else if let problem {
-                ContentUnavailableView("The app didn't load", systemImage: "puzzlepiece",
-                                       description: Text(problem))
+                ContentUnavailableView {
+                    Label("The app didn't load", systemImage: "puzzlepiece")
+                } description: {
+                    Text(problem)
+                } actions: {
+                    Button("Close") { dismiss() }
+                }
             } else {
                 ProgressView()
+                    .overlay(alignment: .topTrailing) {
+                        Button("Close") { dismiss() }.padding()
+                    }
             }
         }
-        .navigationTitle(app.title)
-        .navigationBarTitleDisplayMode(.inline)
-        .safeAreaInset(edge: .bottom) { NowPlayingBar() }
+        .sheet(isPresented: $chrome.menuShown, onDismiss: {
+            if closing { dismiss() }
+        }) {
+            AppMenu(title: app.title,
+                    reload: { chrome.menuShown = false; chrome.webView?.reload() },
+                    close: { closing = true; chrome.menuShown = false })
+        }
         // An app's forum_post is recorded on the phone; sync sends it, and
         // the repository's sync status shows any refusal (ocx_host_v1).
         .onReceive(NotificationCenter.default.publisher(for: HostV1.wrote)) { note in
@@ -83,6 +106,8 @@ private struct AppRow: View {
     let app: PluginHost.App
     let repoHere: Bool
     @AppStorage private var on: Bool
+    @State private var open = false
+    @EnvironmentObject private var store: RepoStore
 
     init(app: PluginHost.App, repoHere: Bool) {
         self.app = app
@@ -102,13 +127,93 @@ private struct AppRow: View {
                 }
             }
             if on {
-                NavigationLink {
-                    PluginView(app: app)
+                Button {
+                    open = true
                 } label: {
                     Label("Open \(app.title)", systemImage: "puzzlepiece")
                 }
             }
         }
+        .fullScreenCover(isPresented: $open) {
+            PluginView(app: app)
+                .environmentObject(store)
+        }
+    }
+}
+
+/// The app's menu, from window.stone.menu() or the right-edge swipe. It
+/// names the app, not Stone: a user of a distributed app needn't know what
+/// Stone or OCX are (Jason, ocx-console ce5ff357ec).
+private struct AppMenu: View {
+    let title: String
+    let reload: () -> Void
+    let close: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                NowPlayingBar()
+                List {
+                    Button(action: reload) {
+                        Label("Reload \(title)", systemImage: "arrow.clockwise")
+                    }
+                    Button(action: close) {
+                        Label("Close \(title)", systemImage: "xmark.circle")
+                    }
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .presentationDetents([.medium])
+    }
+}
+
+/// What lets an app have the whole screen and still be left: the page's
+/// window.stone.menu() and a swipe in from the right edge both open
+/// AppMenu. The page labels its own entry however it likes; Stone shows
+/// it nothing. The right edge, because neither Baseball Beagle nor the
+/// Console uses it, and iOS keeps the left (back) and bottom (Home) edges.
+@MainActor
+final class AppChrome: NSObject, ObservableObject, WKScriptMessageHandler, UIGestureRecognizerDelegate {
+    @Published var menuShown = false
+    weak var webView: WKWebView?
+
+    static let messageName = "stoneMenu"
+    /// window.stone.menu(), fixed before the page's own scripts run.
+    static let hook = WKUserScript(source: """
+        (() => {
+          const menu = () => { window.webkit.messageHandlers.\(messageName).postMessage(""); };
+          Object.defineProperty(window, "stone", {value: Object.freeze({menu}), writable: false, configurable: false});
+        })();
+        """, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+
+    /// Gives a configuration the hook, answered by this chrome.
+    func install(on configuration: WKWebViewConfiguration) {
+        configuration.userContentController.addUserScript(Self.hook)
+        configuration.userContentController.add(self, name: Self.messageName)
+    }
+
+    /// The right-edge swipe, on the app's web view.
+    func attach(to view: WKWebView) {
+        webView = view
+        let edge = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(edgeSwiped(_:)))
+        edge.edges = .right
+        edge.delegate = self
+        view.addGestureRecognizer(edge)
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        menuShown = true
+    }
+
+    @objc func edgeSwiped(_ gesture: UIScreenEdgePanGestureRecognizer) {
+        if gesture.state == .began { menuShown = true }
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        true
     }
 }
 
@@ -348,11 +453,14 @@ private struct WaitingNotice: View {
 
 private struct PluginWebView: UIViewRepresentable {
     let handler: PluginSchemeHandler
+    let chrome: AppChrome
 
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.setURLSchemeHandler(handler, forURLScheme: PluginSchemeHandler.scheme)
+        chrome.install(on: configuration)
         let view = WKWebView(frame: .zero, configuration: configuration)
+        chrome.attach(to: view)
         view.navigationDelegate = context.coordinator
         view.load(URLRequest(url: PluginSchemeHandler.start))
         return view
