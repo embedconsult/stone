@@ -321,6 +321,7 @@ struct VerifyView: View {
         session.auto.append(await appSqlAnswers())
         session.auto.append(await appReadsPost())
         session.auto.append(failedFetchSaysWhy())
+        session.auto.append(binaryPageWhole())
         session.auto.append(await appFossilAllowed())
         session.auto.append(await hostV1Writes())
         session.auto.append(await serverConfirmsArtifacts())
@@ -683,6 +684,22 @@ struct VerifyView: View {
         outcome.detail = "\(status): \(error.isEmpty ? String(decoding: data.prefix(100), as: UTF8.self) : error)"
         return outcome
     }
+    /// An app's binary page reaches the web view byte for byte: zero bytes
+    /// and bytes that aren't UTF-8 included, as the Lab's compiler.wasm
+    /// ("\0asm" first) needs (stone run 92e392368a: it arrived empty).
+    private func binaryPageWhole() -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "An app's binary page arrives byte for byte")
+        let wasm = Data([0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0xFF, 0xFE, 0x80, 0x00])
+        var output = Data("Status: 200 OK\r\nContent-Type: application/wasm\r\n\r\n".utf8)
+        output.append(wasm)
+        let run = WasmRunner.Result(code: 0, output: "", error: "", bytes: output)
+        let (status, headers, page) = PluginSchemeHandler.response(run, request: "GET /book/lab/compiler.wasm")
+        outcome.passed = status == 200 && headers["Content-Type"] == "application/wasm"
+            && page == wasm && headers["Content-Length"] == String(wasm.count)
+        outcome.detail = "\(status), \(page.count) of \(wasm.count) bytes" + (page == wasm ? ", the same" : ", different")
+        return outcome
+    }
+
     /// Only listed Fossil commands and options reach Fossil from an app
     /// (PluginHost.refusal): shell, json, other commands, -R, "--", other
     /// logins and paths outside the app's file are refused; what the
