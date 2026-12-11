@@ -11,17 +11,23 @@ __attribute__((import_module("ocx_host_v1"), import_name("cache")))
 int cache(const char *request, u32 size);
 __attribute__((import_module("ocx_host_v1"), import_name("reply")))
 int reply(char *buffer, u32 size);
+/* stone-media copies its cache reply this way: both replies share one buffer. */
+__attribute__((import_module("console_host"), import_name("reply")))
+int console_reply(char *buffer, u32 size);
 
 static const char head[] = "Content-Type: application/json\r\n\r\n";
 static const char request[] =
     "{\"operation\":\"read\",\"sha3\":\"3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532\","
     "\"offset\":0,\"length\":3}";
-static char answer[4096];
+static char answer[4096], again[4096];
+static const char gap[] = "\n";
 
 void _start(void) {
     int n = cache(request, sizeof request - 1);
     int got = n > 0 ? reply(answer, n < (int)sizeof answer ? (u32)n : sizeof answer) : 0;
-    ciovec out[2] = { { head, sizeof head - 1 }, { answer, got > 0 ? (u32)got : 0 } };
+    int got2 = n > 0 ? console_reply(again, n < (int)sizeof again ? (u32)n : sizeof again) : 0;
+    ciovec out[4] = { { head, sizeof head - 1 }, { answer, got > 0 ? (u32)got : 0 },
+                      { gap, 1 }, { again, got2 > 0 ? (u32)got2 : 0 } };
     u32 written;
-    fd_write(1, out, 2, &written);
+    fd_write(1, out, 4, &written);
 }

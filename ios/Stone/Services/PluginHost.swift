@@ -1170,6 +1170,9 @@ enum JSONScan {
 ///   at EOF; not_cached otherwise.
 /// - drop {sha3}: releases the caller's reference; the file goes with the
 ///   last one, and a transfer in flight can't restore it.
+/// - add {url, size?}: Stone's proposed addition for files with no known
+///   hash yet (podcast episodes); answers the sha3 once cached. See add().
+///   drop {url} stops an add in flight.
 /// - query {sha3, sql}: Stone's proposed addition (ollama 447ab724bb):
 ///   read-only SQL on a cached SQLite file such as MBTiles ("in general, we
 ///   like sqlite as we already have a strong dependency on it"); blobs come
@@ -1254,8 +1257,8 @@ enum HostCache {
 
     private static let fieldsAllowed: [String: Set<String>] = [
         "get": ["operation", "sha3", "url", "size"], "status": ["operation", "sha3"],
-        "read": ["operation", "sha3", "offset", "length"], "drop": ["operation", "sha3"],
-        "query": ["operation", "sha3", "sql"],
+        "read": ["operation", "sha3", "offset", "length"], "drop": ["operation", "sha3", "url"],
+        "query": ["operation", "sha3", "sql"], "add": ["operation", "url", "size"],
     ]
 
     /// A nonnegative whole JSON number (not a boolean), or nil.
@@ -1267,10 +1270,24 @@ enum HostCache {
 
     static func answer(_ fields: [String: Any], _ host: PluginHost.Context) -> [String: Any] {
         guard let operation = fields["operation"] as? String, let allowed = fieldsAllowed[operation] else {
-            return HostV1.error("invalid", "cache needs an operation: get, status, read, drop or query")
+            return HostV1.error("invalid", "cache needs an operation: get, add, status, read, drop or query")
         }
         if let extra = fields.keys.first(where: { !allowed.contains($0) }) {
             return HostV1.error("invalid", "cache \(operation) takes no field \(extra)")
+        }
+        if operation == "drop", fields["sha3"] == nil, let text = fields["url"] as? String {
+            let app = owner(host.app)
+            guard !app.isEmpty, host.writable else { return HostV1.error("denied", "drop needs a POST from the app's own page") }
+            return dropAdd(text, app)
+        }
+        if operation == "add" {
+            let app = owner(host.app)
+            guard !app.isEmpty else { return HostV1.error("denied", "this app has no cache") }
+            guard host.writable else { return HostV1.error("denied", "add needs a POST from the app's own page") }
+            guard let text = fields["url"] as? String else { return HostV1.error("invalid", "add needs url") }
+            let asked: Int64? = fields["size"] == nil ? entryLimit : whole(fields["size"])
+            guard let limit = asked else { return HostV1.error("invalid", "size is a whole number") }
+            return add(text, limit, app, sized: fields["size"] != nil)
         }
         guard let sha3 = fields["sha3"] as? String, isKey(sha3) else {
             return HostV1.error("invalid", "cache needs sha3, 64 lowercase hex digits")
@@ -1378,8 +1395,7 @@ enum HostCache {
             addRef(app, sha3)
             return ["state": "fetching", "received": max(0, fetching.task.countOfBytesReceived), "size": size]
         }
-        let pending = tasks.values.reduce(Int64(0)) { $0 + $1.size }
-        guard used() + pending + size <= storageLimit else {
+        guard used() + pending() + size <= storageLimit else {
             return HostV1.error("limit", "the cache holds at most \(storageLimit) bytes")
         }
         var request = URLRequest(url: url)
@@ -1420,6 +1436,129 @@ enum HostCache {
         return ["state": "fetching", "received": 0, "size": size]
     }
 
+    // MARK: add: a file whose hash isn't known yet
+
+    /// Transfers by url for add, and what each finished one became.
+    /// Keyed by app and url ("APP\nURL"): each app's add is its own.
+    private static var adds: [String: (task: URLSessionDownloadTask, limit: Int64, reserve: Int64, watch: NSKeyValueObservation)] = [:]
+    /// What a finished add became, kept 10 minutes: long enough for the
+    /// app to poll and write its record, short enough that a later add of
+    /// a url whose bytes change (podcast ads) is downloaded and hashed anew.
+    private static var added: [String: (sha3: String, size: Int64, at: Date)] = [:]
+    private static var addFailed: [String: (message: String, at: Date)] = [:]
+    static let addMemory: TimeInterval = 10 * 60
+    /// Budget reserved for an add with no size given (its limit stays 512 MiB).
+    static let addReserve: Int64 = 64 << 20
+
+    /// Bytes reserved by transfers in flight, gets and adds. Under the lock.
+    private static func pending() -> Int64 {
+        tasks.values.reduce(Int64(0)) { $0 + $1.size } + adds.values.reduce(Int64(0)) { $0 + $1.reserve }
+    }
+
+    /// Forgets add results past addMemory, and the oldest beyond failureLimit.
+    private static func trimAdds() {
+        let cutoff = Date().addingTimeInterval(-addMemory)
+        added = added.filter { $0.value.at > cutoff }
+        addFailed = addFailed.filter { $0.value.at > cutoff }
+        while added.count > failureLimit, let oldest = added.min(by: { $0.value.at < $1.value.at }) { added[oldest.key] = nil }
+        while addFailed.count > failureLimit, let oldest = addFailed.min(by: { $0.value.at < $1.value.at }) { addFailed[oldest.key] = nil }
+    }
+
+    /// drop {url}: stops this app's add of url, which has no sha3 yet.
+    static func dropAdd(_ text: String, _ app: String) -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        let key = app + "\n" + text
+        if let running = adds.removeValue(forKey: key) {
+            running.watch.invalidate()
+            running.task.cancel()
+        }
+        added[key] = nil
+        addFailed[key] = nil
+        return ["state": "absent"]
+    }
+
+    /// add {url, size?}: Stone's proposed addition for media whose record
+    /// has no hash yet, such as a podcast episode (stone-media, Dec 11). The
+    /// host downloads url (at most size bytes, default the per-file limit),
+    /// names the file by its SHA3-256 and adds the caller's reference.
+    /// Calling add again with the same url reports progress and then
+    /// {"state": "cached", "sha3", "received", "size"}, so the app can write
+    /// the sha3: line into its record; from then on it is an ordinary entry.
+    static func add(_ text: String, _ asked: Int64, _ app: String, sized: Bool = true) -> [String: Any] {
+        guard let url = URL(string: text) else { return HostV1.error("invalid", "url isn't an address") }
+        guard allowed(url) else { return HostV1.error("denied", "the cache fetches only public HTTPS addresses") }
+        let limit = min(asked, entryLimit)
+        let key = app + "\n" + text
+        lock.lock()
+        defer { lock.unlock() }
+        trimAdds()
+        if let done = added[key], self.size(done.sha3) != nil {
+            addRef(app, done.sha3)
+            return ["state": "cached", "sha3": done.sha3, "received": done.size, "size": done.size]
+        }
+        if let running = adds[key] {
+            let expected = running.task.countOfBytesExpectedToReceive
+            return ["state": "fetching", "received": max(0, running.task.countOfBytesReceived),
+                    "size": expected > 0 ? (expected as Any) : (NSNull() as Any)]
+        }
+        // A failure is told once to this app; its next add retries.
+        if let failure = addFailed.removeValue(forKey: key) {
+            return ["state": "failed", "received": 0, "size": NSNull(), "message": failure.message]
+        }
+        let reserve = sized ? limit : min(limit, addReserve)
+        guard used() + pending() + reserve <= storageLimit else {
+            return HostV1.error("limit", "the cache holds at most \(storageLimit) bytes")
+        }
+        var request = URLRequest(url: url)
+        request.httpShouldHandleCookies = false
+        var mine = -1
+        let task = session.downloadTask(with: request) { location, response, error in
+            var why: String?
+            var digest = "", got: Int64 = -1
+            if let error {
+                why = error.localizedDescription
+            } else if let location {
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    why = "HTTP \(http.statusCode)"
+                } else {
+                    let attributes = try? FileManager.default.attributesOfItem(atPath: location.path)
+                    got = (attributes?[.size] as? NSNumber)?.int64Value ?? -1
+                    var hex = [CChar](repeating: 0, count: 65)
+                    if got < 0 || got > limit { why = "it is \(got) bytes, over \(limit)" }
+                    else if stone_fossil_sha3_file(location.path, &hex) != 0 { why = "couldn't read the download" }
+                    else { digest = String(cString: hex) }
+                }
+            } else {
+                why = "no file came back"
+            }
+            lock.lock()
+            defer { lock.unlock() }
+            guard let current = adds[key], current.task.taskIdentifier == mine else { return }
+            current.watch.invalidate()
+            adds[key] = nil
+            if current.task.countOfBytesReceived > limit { why = "it sent more than \(limit) bytes" }
+            if why == nil {
+                why = self.size(digest) != nil ? nil : publish(digest, location)
+                if why == nil {
+                    addRef(app, digest)
+                    added[key] = (digest, got, Date())
+                }
+            }
+            if let why {
+                addFailed[key] = (why, Date())
+                trimAdds()
+                HangLog.appFault("cache add failed", "The host cache didn't keep \(text): \(why)")
+            }
+        }
+        mine = task.taskIdentifier
+        let watch = task.observe(\.countOfBytesReceived) { observed, _ in
+            if observed.countOfBytesReceived > limit { observed.cancel() }
+        }
+        adds[key] = (task, limit, reserve, watch)
+        task.resume()
+        return ["state": "fetching", "received": 0, "size": NSNull()]
+    }
     /// Bytes held by verified files.
     private static func used() -> Int64 {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: objects.path)) ?? []

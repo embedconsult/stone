@@ -53,7 +53,12 @@ static int32_t stone_wasm_copy_reply(wasm_exec_env_t env, uint8_t *buffer, uint3
 
 /* The agreed WASM host API (ollama docs/wasm-host.md, ocx_host_v1): its
  * calls reach the host callback as "ocx_host_v1.NAME". Stone answers
- * `fossil` (forum_post, markdown) and `cache`; `reply` is shared. */
+ * `fossil` (forum_post, markdown) and `cache`; `reply` is shared.
+ * Kept that way on purpose: console_host.reply and ocx_host_v1.reply read
+ * the same buffer, whichever module the call came from. stone-media copies
+ * its cache reply with console_host.reply, since Crystal names a wasm
+ * import by its import name and two imports called reply collide (stone
+ * run 92e392368a, Dec 11). */
 static char *stone_wasm_copy(const char *text);
 
 static int32_t stone_wasm_v1_call(const char *name, uint8_t *p, uint32_t n) {
