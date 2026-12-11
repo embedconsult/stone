@@ -1279,12 +1279,23 @@ final class LabWorkerProbe: NSObject, WKScriptMessageHandler, WKNavigationDelega
         let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: configuration)
         view.navigationDelegate = self
         self.view = view
+        // In a window, nearly invisible: iOS may suspend a web view's content
+        // process when its view is in none, and the probe would then time out
+        // for a reason that isn't Stone's.
+        view.alpha = 0.01
+        view.isUserInteractionEnabled = false
+        let window = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)
+        window?.addSubview(view)
         view.load(URLRequest(url: PluginSchemeHandler.start))
         let end = Date().addingTimeInterval(seconds)
         while answer == nil && Date() < end {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
         view.stopLoading()
+        view.removeFromSuperview()
         view.configuration.userContentController.removeScriptMessageHandler(forName: "probe")
         self.view = nil
         return answer ?? "no answer in \(Int(seconds)) s"
