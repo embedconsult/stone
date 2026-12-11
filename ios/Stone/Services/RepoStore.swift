@@ -49,6 +49,8 @@ struct RepoSyncRecord: Equatable {
     let finishedAt: Date
     /// Fossil's output for that sync, with Stone's phase timings appended.
     let log: String
+    /// The repo was read-only for this login (Repo.readOnly): it pulled.
+    var readOnly = false
 }
 
 /// Owns the set of repositories: where their files live, their metadata, and
@@ -294,7 +296,7 @@ final class RepoStore: ObservableObject {
         do {
             // Only posts recorded before this sync began can have gone with it.
             let pending = AppPosts.pending(repo.fileName)
-            let output = try await runSync(repo)
+            let output = try await runSync(repo, trigger: trigger)
             let status = Self.status(forOutput: output)
             record(status, trigger: trigger, log: output, for: repo.id)
             if case .success = status { await confirmAppPosts(repo, pending, trigger: trigger, log: output) }
@@ -373,7 +375,9 @@ final class RepoStore: ObservableObject {
     static let syncFinished = Notification.Name("StoneRepoSyncFinished")
 
     private func record(_ status: RepoSyncStatus, trigger: SyncTrigger, log: String, for id: UUID) {
-        syncRecords[id] = RepoSyncRecord(status: status, trigger: trigger, finishedAt: Date(), log: log)
+        let readOnly = repos.first(where: { $0.id == id })?.readOnly == true
+        syncRecords[id] = RepoSyncRecord(status: status, trigger: trigger, finishedAt: Date(), log: log,
+                                         readOnly: readOnly)
         NotificationCenter.default.post(name: Self.syncFinished, object: nil)
     }
 
@@ -423,7 +427,7 @@ final class RepoStore: ObservableObject {
         return .failure(error.localizedDescription)
     }
 
-    private func runSync(_ repo: Repo) async throws -> String {
+    private func runSync(_ repo: Repo, trigger: SyncTrigger) async throws -> String {
         guard let remote = repo.remoteURL, !remote.isEmpty else {
             throw StoreError.noRemote
         }
@@ -434,12 +438,35 @@ final class RepoStore: ObservableObject {
         var ticketConfigPullSeconds: TimeInterval?
         var skinPullSeconds: TimeInterval?
 
+        // What this phone made and hasn't sent, read before the sync: a
+        // push empties `unsent` even when the server then refuses it.
+        let held = Self.unsentRids(path)
+        // A read-only clone pulls; the Sync button still tries a full sync.
+        var verb = repo.readOnly == true && trigger != .syncButton ? "pull" : "sync"
+
         var syncStartedAt = Date()
-        HangLog.doing("sync \(repo.name)")
-        var result = await engine.run(["sync", authURL, "-R", path])
-        HangLog.doing("sync \(repo.name) done")
-        Self.logStall("sync \(repo.name)", result)
+        HangLog.doing("\(verb) \(repo.name)")
+        var result = await engine.run([verb, authURL, "-R", path])
+        HangLog.doing("\(verb) \(repo.name) done")
+        Self.logStall("\(verb) \(repo.name)", result)
         var syncSeconds = Date().timeIntervalSince(syncStartedAt)
+
+        if verb == "sync", Self.refusedWrite(result.output) {
+            // This login may only read here: mark it, keep what couldn't go,
+            // and pull. Not a retry of the same thing: a pull asks for no
+            // more than the login has.
+            setReadOnly(repo.id, true, holding: held)
+            verb = "pull"
+            syncStartedAt = Date()
+            HangLog.doing("pull \(repo.name)")
+            result = await engine.run(["pull", authURL, "-R", path])
+            HangLog.doing("pull \(repo.name) done")
+            Self.logStall("pull \(repo.name)", result)
+            syncSeconds += Date().timeIntervalSince(syncStartedAt)
+        } else if verb == "sync", result.succeeded, repo.readOnly == true {
+            // A full sync went through: this login may write here now.
+            setReadOnly(repo.id, false, holding: [])
+        }
 
         if !result.succeeded, Self.indicatesMissingTicketColumn(result.output) {
             // Self-heal (ticket 11018cb484's original case): sync itself
@@ -452,10 +479,10 @@ final class RepoStore: ObservableObject {
             recordTicketConfigPull(for: repo.id)
 
             syncStartedAt = Date()
-            HangLog.doing("sync \(repo.name) again")
-            result = await engine.run(["sync", authURL, "-R", path])
-            HangLog.doing("sync \(repo.name) done")
-            Self.logStall("sync \(repo.name)", result)
+            HangLog.doing("\(verb) \(repo.name) again")
+            result = await engine.run([verb, authURL, "-R", path])
+            HangLog.doing("\(verb) \(repo.name) done")
+            Self.logStall("\(verb) \(repo.name)", result)
             syncSeconds += Date().timeIntervalSince(syncStartedAt)
         } else if result.succeeded, Self.isConfigPullDue(lastPullAt: repo.lastTicketConfigPullAt) {
             // Not broken, but ticket config also carries report/edit setup
@@ -485,15 +512,52 @@ final class RepoStore: ObservableObject {
             recordSkinPull(for: repo.id)
         }
 
-        let annotated = Self.appendPhaseTimings(
+        var annotated = Self.appendPhaseTimings(
             to: result.output,
             ticketConfigPullSeconds: ticketConfigPullSeconds,
             syncSeconds: syncSeconds,
             skinPullSeconds: skinPullSeconds
         )
+        if verb == "pull" {
+            // Read-only here: anything made on this phone can't go, and
+            // that's a failure, never hidden behind the pull's success.
+            let waiting = Set(held).union(self.repos.first(where: { $0.id == repo.id })?.unsendable ?? [])
+            setReadOnly(repo.id, true, holding: Array(waiting))
+            let posts = AppPosts.pending(repo.fileName).count
+            if !waiting.isEmpty || posts > 0 {
+                let what = waiting.isEmpty ? "\(posts) app post(s)" : "\(waiting.count) thing(s)"
+                lastSyncLog = annotated
+                throw StoreError.fossil("\(what) made on this phone can't be sent: this login may only read \(repo.name) here.\n\n" + annotated)
+            }
+            annotated = "Read-only here: this login may only read \(repo.name), so Stone pulled it and sent nothing.\n\n" + annotated
+        }
         lastSyncLog = annotated
         lastSyncReceivedCounts[repo.id] = Self.parseArtifactCounts(result.output)?.received ?? 0
         return annotated
+    }
+
+    /// The server's answer to a push from a login without write (Fossil's
+    /// xfer.c "not authorized to write"), as opposed to a local SQLite
+    /// authorizer's "not authorized" (ticket f0c612c027).
+    nonisolated static func refusedWrite(_ output: String) -> Bool {
+        output.range(of: "not authorized to write", options: .caseInsensitive) != nil
+    }
+
+    /// Fossil's record of artifacts made in this clone and not yet sent
+    /// (its unsent table, less private ones): forum posts, tickets, wiki,
+    /// check-ins. Pulled artifacts never enter it.
+    nonisolated static func unsentRids(_ path: String) -> [Int] {
+        FossilQuery.rows(path, "SELECT rid FROM unsent EXCEPT SELECT rid FROM private")
+            .compactMap { $0.first.flatMap { Int($0) } }
+    }
+
+    private func setReadOnly(_ id: UUID, _ readOnly: Bool, holding: [Int]) {
+        guard let idx = repos.firstIndex(where: { $0.id == id }) else { return }
+        let unsendable = readOnly ? holding.sorted() : []
+        guard repos[idx].readOnly != readOnly || (repos[idx].unsendable ?? []) != unsendable else { return }
+        repos[idx].readOnly = readOnly
+        repos[idx].unsendable = unsendable
+        save()
     }
 
     private func recordTicketConfigPull(for id: UUID, at date: Date = Date()) {

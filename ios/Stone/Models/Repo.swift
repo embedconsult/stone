@@ -32,6 +32,18 @@ struct Repo: Identifiable, Codable, Equatable, Hashable {
     /// the schema-mismatch self-heal ticket config also does.
     var lastSkinPullAt: Date?
 
+    /// The server refused this clone's login a push: it may only read here
+    /// (Fossil cap i missing). Syncs then pull, and the repo's status shows
+    /// "read-only here" (stone run 92e392368a: Verify's Ball Beagle sync).
+    /// The Sync button still tries a full sync, so a later grant shows on
+    /// a tap. `nil`, as in an index saved before this field, means false.
+    var readOnly: Bool?
+
+    /// Artifacts made on this phone (Fossil's unsent table) that a read-only
+    /// sync couldn't send, by rid. Kept here because a refused push still
+    /// empties `unsent`. Any of them makes a read-only sync a failure.
+    var unsendable: [Int]?
+
     init(id: UUID = UUID(), name: String, fileName: String, remoteURL: String? = nil,
          lastTicketConfigPullAt: Date? = nil, lastSkinPullAt: Date? = nil) {
         self.id = id

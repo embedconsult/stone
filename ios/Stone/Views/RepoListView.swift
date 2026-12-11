@@ -33,6 +33,15 @@ struct RepoListView: View {
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             }
+                            // Lasting, unlike the 15-minute sync icon.
+                            if repo.readOnly == true {
+                                Label(repo.unsendable?.isEmpty == false
+                                      ? "Read-only here: \(repo.unsendable?.count ?? 0) made on this phone can't be sent"
+                                      : "Read-only here: syncs pull only",
+                                      systemImage: "eye")
+                                    .font(.caption)
+                                    .foregroundStyle(repo.unsendable?.isEmpty == false ? Color.red : Color.blue)
+                            }
                         }
                         Spacer()
                         syncStatusIcon(for: repo)
@@ -209,7 +218,7 @@ struct RecentSyncButton: View {
         TimelineView(.periodic(from: .now, by: 30)) { context in
             if let record, context.date.timeIntervalSince(record.finishedAt) < Self.shownFor {
                 Button(action: action) {
-                    SyncStatusIcon(status: record.status)
+                    SyncStatusIcon(status: record.status, readOnly: record.readOnly)
                 }
                 // Borderless, so a tap on the icon opens the results rather
                 // than the row's navigation link.
@@ -225,9 +234,16 @@ struct RecentSyncButton: View {
 /// any other failure.
 struct SyncStatusIcon: View {
     let status: RepoSyncStatus
+    /// A pull of a repo this login may only read (Repo.readOnly): a blue
+    /// eye, not the green check, so "read-only here" shows at a glance.
+    var readOnly = false
 
     var body: some View {
         switch status {
+        case .success where readOnly:
+            Image(systemName: "eye.circle.fill")
+                .foregroundStyle(.blue)
+                .accessibilityLabel(status.line(readOnly: true))
         case .success:
             Image(systemName: "checkmark.circle.fill")
                 .foregroundStyle(.green)
@@ -266,6 +282,15 @@ extension RepoSyncStatus {
         case .failure(let message): return "Sync failed: \(message)"
         }
     }
+
+    /// The summary, saying "read-only here" for a pull of a repo this
+    /// login may only read.
+    func line(readOnly: Bool) -> String {
+        if readOnly, case .success(_, let received) = self {
+            return "Read-only here — pulled, \(received) received, nothing sent"
+        }
+        return summary
+    }
 }
 
 /// One repo's latest sync in full: what it achieved, when, and Fossil's
@@ -281,9 +306,9 @@ struct SyncResultView: View {
             List {
                 Section {
                     Label {
-                        Text(record.status.summary)
+                        Text(record.status.line(readOnly: record.readOnly))
                     } icon: {
-                        SyncStatusIcon(status: record.status)
+                        SyncStatusIcon(status: record.status, readOnly: record.readOnly)
                     }
                     LabeledContent("Started by", value: record.trigger.rawValue)
                     LabeledContent("Finished") {
@@ -314,7 +339,7 @@ struct SyncResultView: View {
     private var copyText: String {
         let finished = record.finishedAt.formatted(date: .abbreviated, time: .standard)
         return """
-        \(repoName): \(record.status.summary)
+        \(repoName): \(record.status.line(readOnly: record.readOnly))
         Started by: \(record.trigger.rawValue)
         Finished: \(finished)
 
