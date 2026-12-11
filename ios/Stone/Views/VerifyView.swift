@@ -777,12 +777,22 @@ struct VerifyView: View {
             ["uv", "list", "--as", "--vfs", "unix-none"], ["uv", "cat", "--as", "--chdir", "/"],
             ["uv", "add", "{file}", "--as", "--vfs"], ["tag", "add", "--raw", "comment", "abc", "new"],
             ["tag", "cancel", "--raw", "sym-trunk", "abc"], ["uv", "a", "{file}", "--as", "x"],
+            // Tickets: only the media record fields, a full id, pairs.
+            ["ticket", "add", "private_contact", "x"], ["ticket", "set", "abc", "title", "t"],
+            ["ticket", "set", String(repeating: "a", count: 40), "username", "x"], ["ticket", "add", "title"],
+            ["ticket", "add", "title", "t", "--uuid-override", "abc"], ["ticket", "list"], ["ticket", "history", "abc"],
+            ["ticket", "set", String(repeating: "a", count: 40), "title", "-x"],
         ]
         let allowed: [[String]] = [
             ["sql", "--readonly"], ["sq"], ["test-markdown-render", "--safe", "-"], ["sha3sum", "{file}"],
             ["uv", "add", "{file}", "--as", "images/x.png"], ["uv", "list"], ["uv", "cat", "images/x.png"],
             ["tag", "add", "--raw", "console-name", "abc", "name", "--user", login],
             ["tag", "cancel", "--raw", "console-name", "abc", "-U", login],
+            // stone-media's three forms.
+            ["ticket", "add", "type", "Media", "status", "Open", "title", "T", "comment", "guid: x",
+             "--uuid-override", String(repeating: "b", count: 40), "-q"],
+            ["ticket", "set", String(repeating: "b", count: 40), "title", "T", "comment", "guid: x", "-q"],
+            ["ticket", "set", String(repeating: "b", count: 40), "+icomment", "sha3: " + String(repeating: "c", count: 64), "-q"],
         ]
         let letThrough = refused.filter { PluginHost.refusal($0, login: login) == nil }
         let stopped = allowed.filter { PluginHost.refusal($0, login: login) != nil }

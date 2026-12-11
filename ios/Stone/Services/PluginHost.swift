@@ -339,6 +339,19 @@ enum PluginHost {
         /// It takes -R and -U (the sum commands take neither and would
         /// refuse Stone's).
         var repository = true
+        /// A ticket write: its plain arguments are FIELD VALUE pairs, the
+        /// fields only the media record pattern's (stone-media
+        /// docs/record-pattern.md); `ticket set` names a full ticket id
+        /// first, and --uuid-override takes only a full id.
+        var ticket = false
+    }
+
+    /// The ticket fields an app may write: Fossil's stock fields that the
+    /// media record pattern uses (+icomment appends).
+    static let ticketFields: Set<String> = ["type", "status", "title", "comment", "icomment", "+icomment"]
+
+    static func isTicketID(_ text: String) -> Bool {
+        text.count == 40 && text.allSatisfy { "0123456789abcdef".contains($0) }
     }
     static let allowed: [String: Allowed] = [
         "sql": Allowed(flags: ["--readonly"]),
@@ -351,6 +364,10 @@ enum PluginHost {
         "uv ls": Allowed(),
         "tag add": Allowed(flags: ["--raw"], firstArgument: "console-name", writes: true),
         "tag cancel": Allowed(flags: ["--raw"], firstArgument: "console-name", writes: true),
+        // stone-media's records (stone run 92e392368a, Dec 11): import a feed
+        // or manifest, update a record, append a copy: or sha3: line.
+        "ticket add": Allowed(flags: ["-q"], valued: ["--uuid-override"], writes: true, ticket: true),
+        "ticket set": Allowed(flags: ["-q"], writes: true, ticket: true),
     ]
 
     /// The rule for an app's Fossil arguments, or why Stone refuses them.
@@ -365,7 +382,7 @@ enum PluginHost {
         let command = first.count >= 2 && "sqlite3".hasPrefix(first) ? "sql" : first
         var rest = args.dropFirst().makeIterator()
         var key = command
-        if allowed[command] == nil, ["uv", "tag"].contains(command), let sub = rest.next() {
+        if allowed[command] == nil, ["uv", "tag", "ticket"].contains(command), let sub = rest.next() {
             key = "\(command) \(sub)"
         }
         guard let rule = allowed[key] else { return no("Stone doesn't let an app run fossil \(key).") }
@@ -382,6 +399,9 @@ enum PluginHost {
                 guard let value = rest.next(), !value.hasPrefix("-") else {
                     return no("\(arg) needs a value that doesn't start with -.")
                 }
+                if arg == "--uuid-override", !isTicketID(value) {
+                    return no("--uuid-override takes a ticket id: 40 lowercase hex digits.")
+                }
                 continue
             }
             if arg == "-U" || arg == "--user" {
@@ -394,6 +414,19 @@ enum PluginHost {
         }
         if let wanted = rule.firstArgument, plain.first != wanted {
             return no("fossil \(key) takes only the \(wanted) tag.")
+        }
+        if rule.ticket {
+            var pairs = plain[...]
+            if key == "ticket set" {
+                guard let id = pairs.first, isTicketID(id) else {
+                    return no("fossil ticket set takes a ticket id first: 40 lowercase hex digits.")
+                }
+                pairs = pairs.dropFirst()
+            }
+            guard !pairs.isEmpty, pairs.count % 2 == 0 else { return no("fossil \(key) takes FIELD VALUE pairs.") }
+            for (k, field) in pairs.enumerated() where k % 2 == 0 && !ticketFields.contains(field) {
+                return no("An app may write only the ticket fields \(ticketFields.sorted().joined(separator: ", ")), not \(field).")
+            }
         }
         return .success(rule)
     }
