@@ -116,6 +116,47 @@ final class RepoStoreSyncCredentialTests: XCTestCase {
         }
     }
 
+    // MARK: - uvUploadRefused (opt-in unversioned sync, Dec 12)
+
+    /// `uv sync -n -v` from a login without y while this phone holds a file
+    /// the server lacks, as Stone's Fossil (2.26, through the bridge)
+    /// printed it against a local Fossil 2.27 server on aarch64-1. The real
+    /// sync before it printed nothing about the refusal and exited 0.
+    func testUVUploadRefusedRecognizesDryRunWarning() {
+        let dryRun = "                Bytes      Cards  Artifacts     Deltas\n"
+            + "waiting for server...\n"
+            + "Sent:             143          1          0          0\n"
+            + "         Unable to push unversioned content because you lack\n"
+            + "         sufficient permission on the server\n"
+            + "Received:         666          8          0          0\n"
+            + "Round-trips: 0   Artifacts sent: 0  received: 0\n"
+            + " done, wire bytes sent: 346  received: 608  remote: localhost (::1)\n"
+            + "Uncompressed payload sent: 143  received: 666\n"
+        XCTAssertNotNil(RepoStore.uvUploadRefused(dryRun))
+    }
+
+    /// The same dry run once the login has y and everything went up.
+    func testUVUploadRefusedIgnoresCleanDryRun() {
+        let dryRun = " done, wire bytes sent: 349  received: 302  remote: localhost (::1)\n"
+            + "Uncompressed payload sent: 143  received: 85\n"
+        XCTAssertNil(RepoStore.uvUploadRefused(dryRun))
+    }
+
+    /// Only the upload was refused: the sync's log carries Stone's words,
+    /// and the sync still reads as the success it was, with its counts, so
+    /// what it and the uv pull brought is kept and shown (The One Place,
+    /// Dec 12).
+    func testUVRefusalLeavesTheSyncASuccess() {
+        let why = RepoStore.uvUploadRefused("Unable to push unversioned content because you lack") ?? ""
+        XCTAssertFalse(why.isEmpty)
+        let log = "Round-trips: 1   Artifacts sent: 0  received: 3\n"
+            + "Pull done, wire bytes sent: 308  received: 1444  remote: 127.0.0.1\n\n"
+            + "Unversioned files pulled. " + why
+        guard case .success(sent: 0, received: 3) = RepoStore.status(forOutput: log) else {
+            return XCTFail("\(RepoStore.status(forOutput: log))")
+        }
+    }
+
     // MARK: - detectLocalSQLiteFailure (ticket f0c612c027)
 
     /// The exact bug: this LOCAL SQLite authorizer message contains "not

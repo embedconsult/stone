@@ -44,6 +44,16 @@ struct Repo: Identifiable, Codable, Equatable, Hashable {
     /// empties `unsent`. Any of them makes a read-only sync a failure.
     var unsendable: [Int]?
 
+    /// Its app asked for the repository's unversioned files, with
+    /// <meta name="stone-uv-sync" content="on"> (The One Place, Dec 12:
+    /// opt-in per repository, never for all). Each sync then also runs
+    /// `fossil uv sync`. `nil` means false.
+    var uvSync: Bool?
+
+    /// Why the server wouldn't take unversioned files made on this phone,
+    /// from the last sync that checked; `nil` when it took them all.
+    var uvRefused: String?
+
     init(id: UUID = UUID(), name: String, fileName: String, remoteURL: String? = nil,
          lastTicketConfigPullAt: Date? = nil, lastSkinPullAt: Date? = nil) {
         self.id = id

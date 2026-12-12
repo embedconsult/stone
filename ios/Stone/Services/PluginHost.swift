@@ -150,6 +150,21 @@ enum PluginHost {
         if !code.isEmpty, number != nil { codes.set(key, code) }
         return code
     }
+    /// Each repository's unversioned sync as an app's run sees it, by path:
+    /// RepoStore sets it (opt-in, a sync's refusal) and PluginHost.place
+    /// seeds it from the saved Repo. Read on the module's queue, so locked.
+    final class UVSyncState: @unchecked Sendable {
+        static let shared = UVSyncState()
+        private let lock = NSLock()
+        private var states: [String: (on: Bool, refused: String?)] = [:]
+        func set(_ path: String, on: Bool, refused: String?) {
+            lock.lock(); states[path] = (on, refused); lock.unlock()
+        }
+        func get(_ path: String) -> (on: Bool, refused: String?) {
+            lock.lock(); defer { lock.unlock() }
+            return states[path] ?? (false, nil)
+        }
+    }
     private static let codes = CodeCache()
     private final class CodeCache: @unchecked Sendable {
         private let lock = NSLock()
@@ -160,6 +175,7 @@ enum PluginHost {
     @MainActor
     static func place(_ repo: Repo, _ store: RepoStore) -> Place {
         let path = store.fileURL(for: repo).path
+        UVSyncState.shared.set(path, on: repo.uvSync == true, refused: repo.uvRefused)
         return Place(name: label(remoteURL: repo.remoteURL, fileName: repo.fileName),
                      path: path, login: ConversationStore.login(for: repo), code: projectCode(path),
                      url: RemoteSiteView.siteURL(repo)?.absoluteString ?? "",
@@ -214,6 +230,13 @@ enum PluginHost {
             let caps = FossilQuery.rows(home.path, "SELECT cap FROM user WHERE login = \(FossilQuery.quote(home.login))").first?.first ?? ""
             env += ["FOSSIL_REPOSITORY=\(home.name)", "FOSSIL_USER=\(home.login)", "FOSSIL_CAPABILITIES=\(caps)"]
             if !home.url.isEmpty { env.append("FOSSIL_URL=\(home.url)") }
+            // Whether syncs carry this repository's unversioned files (the
+            // app asked with <meta name="stone-uv-sync" content="on">), and
+            // why the server last refused this phone's, if it did. Present
+            // at all only in a Stone that can sync them.
+            let uv = UVSyncState.shared.get(home.path)
+            env.append("STONE_UV_SYNC=\(uv.on ? "on" : "off")")
+            if let why = uv.refused { env.append("STONE_UV_SYNC_REFUSED=\(why)") }
         }
         return env
     }
@@ -331,6 +354,12 @@ enum PluginHost {
             return ["status": 1, "output": "", "error": problem]
         }
         let result = FossilEngine.shared.runNow(rule.repository ? args + ["-U", place.login, "-R", place.path] : args)
+        // A file the app shared goes out now, as an app's post does
+        // (HostV1.wrote), when its repository syncs unversioned files.
+        if result.succeeded, args.prefix(2) == ["uv", "add"], UVSyncState.shared.get(place.path).on {
+            let path = place.path
+            DispatchQueue.main.async { NotificationCenter.default.post(name: HostV1.wrote, object: path) }
+        }
         return ["status": Int(result.exitCode), "output": result.succeeded ? result.output : "",
                 "error": result.succeeded ? "" : result.output]
     }
