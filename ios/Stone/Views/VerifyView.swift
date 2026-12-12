@@ -1073,16 +1073,17 @@ struct VerifyView: View {
     }
 
     /// The `projects` reply gives each repository with a server its web
-    /// address and project code, beside the old "names".
+    /// address, project code and the login Stone signs with there, beside
+    /// the old "names".
     private func projectsGiveAddresses(_ app: PluginHost.App, _ context: PluginHost.Context) -> VerifyOutcome {
-        var outcome = VerifyOutcome(name: "\(app.title)'s projects call gives each repository's server address")
+        var outcome = VerifyOutcome(name: "\(app.title)'s projects call gives each repository's server address and login")
         let reply = PluginHost.projects(context)
         let entries = reply["projects"] as? [[String: Any]] ?? []
         let all = (context.home.map { [$0] } ?? []) + context.others
         let served = all.filter { !$0.url.isEmpty }
         let wrong = served.filter { place in
             !entries.contains { ($0["name"] as? String) == place.name && ($0["web_url"] as? String) == place.url
-                && ($0["project_code"] as? String) == place.code }
+                && ($0["project_code"] as? String) == place.code && ($0["login"] as? String) == place.login }
         }
         outcome.passed = (reply["names"] as? [String])?.count == all.count && entries.count == all.count && wrong.isEmpty
         outcome.detail = wrong.isEmpty ? "\(served.count) of \(all.count) with an address" : "wrong for " + wrong.map(\.name).joined(separator: ", ")

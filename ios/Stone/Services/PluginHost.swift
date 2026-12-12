@@ -15,7 +15,9 @@ import UniformTypeIdentifiers
 ///   file holding "file"'s bytes. Reply {"status", "output", "error"}.
 /// - `query` {"sql", "args", "repository"?}: a read; "?" takes each arg in
 ///   turn. Reply {"rows": [[TEXT]]}.
-/// - `projects` {}: reply {"names"}, the repositories on this phone.
+/// - `projects` {}: reply {"names", "projects"}, the repositories on this
+///   phone; each project entry has "name", "project_code", "web_url" and
+///   "login".
 /// - `fetch` {"url"}: reply {"status", "type", "body"} (5 MB at most), or
 ///   {"error"}.
 /// - `media` {"action": play|pause|status, "url", "title"}: Stone's player
@@ -257,12 +259,16 @@ enum PluginHost {
     /// its label, project code and "web_url" (its web address without
     /// credentials, null with no server), as the host API names them, so
     /// an app links to another project's pages on that project's own server
-    /// (stone forum a12d40ff97).
+    /// (stone forum a12d40ff97). "login" is the login Stone signs with in
+    /// that clone. Each repository was cloned under its own login, so an app
+    /// checks rights there for that login, not for its own FOSSIL_USER
+    /// (Console Dev, Dec 12: the Console's picker kept only repositories
+    /// whose clone knew the Console's login).
     static func projects(_ host: Context) -> [String: Any] {
         let all = (host.home.map { [$0] } ?? []) + host.others
         let entries: [[String: Any]] = all.map { place in
             let web: Any = place.url.isEmpty ? (NSNull() as Any) : (place.url as Any)
-            return ["name": place.name, "project_code": place.code, "web_url": web]
+            return ["name": place.name, "project_code": place.code, "web_url": web, "login": place.login]
         }
         return ["names": all.map(\.name), "projects": entries]
     }
