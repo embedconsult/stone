@@ -16,8 +16,8 @@
 #   inventory  HTTPS address of the release's file list (release.txt)
 #
 # Hello stays in ios/Stone/Apps/hello, in source.
-# The Console: ocx-console's public wasm release (stone forum a12d40ff97).
-console ocx-console e1698e438fd8fab4b9628b088e73fa4862a487e7 fc6857919c182f2fab172fbff0b203718bdd360c44e214c7c5b0d708cbdd255a 6649e592ab086d3939a640df3bab2d96ebad3bfdef6a8813d32c2de4ad9f7cca https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/fc6857919c18/app.wasm https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/fc6857919c18/release.txt
+# The Console: ocx-console's public wasm release, with the Lab, the ⋯ menu and moving Lab charts (accepted in post d683d373cb).
+console ocx-console e1698e438fd8fab4b9628b088e73fa4862a487e7 e1db5b2f26e48c92535d1fc7b15b855b6e38a99597e3953594049deb8836c83f 41fa7bdbddc00446c679652fac7d85f874cadae8f423d1356bf29962ab75d072 https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/e1db5b2f26e4/app.wasm https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/e1db5b2f26e4/release.txt
 
 # Baseball Beagle: the scorer, practice mode, asks for full screen; rule errors answer, not trap (baseball-beagle forum, run fc7cc36155).
 baseball-beagle baseball-beagle 1ac36d7e6c75befd23e722595e397bc1d91abdf6 9322618b7a510e58d6aeea72b40143a1e8a7a33086ac09c516df5bc7774dc2ce 31f1c2db4dc2a08d79b9cd5fbd66565087bad5c1ba5dcc49a6cc29ae85ae713f https://ollama.openbeagle.org/baseball-beagle/ext/ocx2-cgi/wasm/baseball-beagle/9322618b7a51/app.wasm https://ollama.openbeagle.org/baseball-beagle/ext/ocx2-cgi/wasm/baseball-beagle/9322618b7a51/release.txt
