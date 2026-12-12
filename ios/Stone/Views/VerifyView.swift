@@ -753,7 +753,10 @@ struct VerifyView: View {
     /// window.stone.features says "uv-sync"; an app's run is told
     /// STONE_UV_SYNC and the last refusal; and Fossil's dry-run words for a
     /// login without y (2.26 xfer.c, seen against a local server on
-    /// aarch64-1) are recognized, ordinary output not.
+    /// aarch64-1) are recognized, ordinary output not. Fossil can't sync
+    /// unversioned files by name, so an opted-in repository brings all of
+    /// them (Baseball Beagle's: 34 files, 24.1 MB on Dec 12, mostly
+    /// releases/). A refused upload leaves the sync a success.
     private func uvSyncOptIn() async -> VerifyOutcome {
         var outcome = VerifyOutcome(name: "Only an app page with <meta name=\"stone-uv-sync\" content=\"on\"> gets its unversioned files synced, and a refused upload is said")
         let with = await AppMenuProbe.uvOptIn(true, seconds: 15)
@@ -777,8 +780,13 @@ struct VerifyView: View {
         let envOK = envOn.contains("STONE_UV_SYNC=on") && envOn.contains("STONE_UV_SYNC_REFUSED=refused here")
             && envOff.contains("STONE_UV_SYNC=off") && !envOff.contains { $0.hasPrefix("STONE_UV_SYNC_REFUSED=") }
 
-        outcome.passed = pageOK && words && envOK
-        outcome.detail = "with the meta: \(with); without: \(without); refusal words \(words ? "recognized" : "missed"); run environment \(envOK ? "ok" : "wrong")"
+        // Only the upload is refused: the sync with Stone's words stays a success.
+        let kept: Bool
+        if case .success = RepoStore.status(forOutput: "Round-trips: 1   Artifacts sent: 0  received: 3\n\nUnversioned files pulled. "
+                                            + (RepoStore.uvUploadRefused(refusedText) ?? "")) { kept = true } else { kept = false }
+
+        outcome.passed = pageOK && words && envOK && kept
+        outcome.detail = "with the meta: \(with); without: \(without); refusal words \(words ? "recognized" : "missed"); run environment \(envOK ? "ok" : "wrong"); sync with a refused upload \(kept ? "still a success" : "marked failed"); an opted-in repository brings all its unversioned files"
         return outcome
     }
 

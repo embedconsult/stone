@@ -519,7 +519,7 @@ final class RepoStore: ObservableObject {
             skinPullSeconds: skinPullSeconds
         )
         if self.repos.first(where: { $0.id == repo.id })?.uvSync == true {
-            annotated += "\n\n" + (try await syncUnversioned(repo, authURL: authURL, path: path))
+            annotated += "\n\n" + (await syncUnversioned(repo, authURL: authURL, path: path))
         }
         if verb == "pull" {
             // Read-only here: anything made on this phone can't go, and
@@ -589,9 +589,11 @@ final class RepoStore: ObservableObject {
     /// "missing or incorrect password" from Stone's Fossil, so this is its
     /// own step. Fossil drops an upload the server refuses without a word;
     /// a dry run afterward still has it to send and says the server won't
-    /// take it. That is kept for the app (STONE_UV_SYNC_REFUSED) and fails
-    /// the sync, never hidden.
-    private func syncUnversioned(_ repo: Repo, authURL: String, path: String) async throws -> String {
+    /// take it. That is said for the app (STONE_UV_SYNC_REFUSED) and in the
+    /// sync's log, never hidden; but only the upload was refused, so the
+    /// sync stays a success and keeps what it and the uv pull brought (The
+    /// One Place, Dec 12: a read-only family member still gets new games).
+    private func syncUnversioned(_ repo: Repo, authURL: String, path: String) async -> String {
         HangLog.doing("uv sync \(repo.name)")
         let result = await engine.run(["uv", "sync", authURL, "-R", path])
         HangLog.doing("uv sync \(repo.name) done")
@@ -600,14 +602,13 @@ final class RepoStore: ObservableObject {
         // from that log (status(forOutput:)), and words such as "not
         // authorized" from this step would retell the main sync's result.
         guard result.succeeded else {
-            let first = result.output.split(separator: "\n").first.map(String.init) ?? ""
-            throw StoreError.fossil("\(repo.name)'s unversioned files didn't sync (\(first)).")
+            return "\(repo.name)'s unversioned files didn't sync this time; the rest of the sync did."
         }
         let check = await engine.run(["uv", "sync", "-n", "-v", authURL, "-R", path])
         guard check.succeeded else { return "Unversioned files synced; whether all of this phone's went up isn't known." }
         let refused = Self.uvUploadRefused(check.output)
         setUVRefused(repo.id, refused)
-        if let refused { throw StoreError.fossil(refused) }
+        if let refused { return "Unversioned files pulled. " + refused }
         return "Unversioned files synced."
     }
 
