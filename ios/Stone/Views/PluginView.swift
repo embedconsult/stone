@@ -65,6 +65,13 @@ struct PluginView: View {
         }
         // An app's forum_post is recorded on the phone; sync sends it, and
         // the repository's sync status shows any refusal (ocx_host_v1).
+        // The page asked for its repository's unversioned files: kept for
+        // that repository, which syncs now (RepoStore.setUVSync).
+        .onChange(of: chrome.uvSync) { _, asked in
+            guard asked, let home = PluginHost.context(app, store).home,
+                  let repo = store.repos.first(where: { store.fileURL(for: $0).path == home.path }) else { return }
+            store.setUVSync(repo.id)
+        }
         .onReceive(NotificationCenter.default.publisher(for: HostV1.wrote)) { note in
             guard let path = note.object as? String,
                   let repo = store.repos.first(where: { store.fileURL(for: $0).path == path }) else { return }
@@ -220,14 +227,28 @@ final class AppChrome: NSObject, ObservableObject, WKScriptMessageHandler, UIGes
     @Published var fullScreen = false
     /// The opt-in has been read for the current page (Verify's check).
     var optInRead = false
+    /// The page asked for its repository's unversioned files with
+    /// <meta name="stone-uv-sync" content="on"> (read at document end).
+    @Published var uvSync = false
+    /// That has been read, with window.stone.features as the page saw it
+    /// (Verify's check); nil until then.
+    var uvRead: String?
     weak var webView: WKWebView?
 
     static let messageName = "stoneMenu"
-    /// window.stone.menu(), fixed before the page's own scripts run.
+    /// What this Stone offers a page, in window.stone.features: "menu"
+    /// (window.stone.menu()) and "uv-sync" (it honors
+    /// <meta name="stone-uv-sync" content="on">), so a page can tell an
+    /// older Stone that would keep shared files on the phone.
+    static let features = ["menu", "uv-sync"]
+
+    /// window.stone.menu() and window.stone.features, fixed before the
+    /// page's own scripts run.
     static let hook = WKUserScript(source: """
         (() => {
           const menu = () => { window.webkit.messageHandlers.\(messageName).postMessage(""); };
-          Object.defineProperty(window, "stone", {value: Object.freeze({menu}), writable: false, configurable: false});
+          const features = Object.freeze([\(features.map { "\"\($0)\"" }.joined(separator: ", "))]);
+          Object.defineProperty(window, "stone", {value: Object.freeze({menu, features}), writable: false, configurable: false});
         })();
         """, injectionTime: .atDocumentStart, forMainFrameOnly: true)
 
@@ -235,9 +256,15 @@ final class AppChrome: NSObject, ObservableObject, WKScriptMessageHandler, UIGes
     /// parsed: exactly <meta name="stone-full-screen" content="on"> (agreed
     /// with Console Dev and Baseball Beagle). Its reply is told from menu()'s
     /// by its text.
+    /// The same for unversioned sync: exactly
+    /// <meta name="stone-uv-sync" content="on">, with the features the page
+    /// sees ("uv-sync:on;menu,uv-sync").
     static let optIn = WKUserScript(source: """
         window.webkit.messageHandlers.\(messageName).postMessage(
           document.querySelector('meta[name="stone-full-screen"][content="on"]') ? "full-screen:on" : "full-screen:off");
+        window.webkit.messageHandlers.\(messageName).postMessage(
+          (document.querySelector('meta[name="stone-uv-sync"][content="on"]') ? "uv-sync:on;" : "uv-sync:off;")
+          + ((window.stone && window.stone.features) || []).join(","));
         """, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
 
     /// Gives a configuration the hook and the opt-in check, answered by
@@ -261,6 +288,9 @@ final class AppChrome: NSObject, ObservableObject, WKScriptMessageHandler, UIGes
         if let body = message.body as? String, body.hasPrefix("full-screen:") {
             fullScreen = body == "full-screen:on"
             optInRead = true
+        } else if let body = message.body as? String, body.hasPrefix("uv-sync:") {
+            uvSync = body.hasPrefix("uv-sync:on;")
+            uvRead = body
         } else {
             menuShown = true
         }

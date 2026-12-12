@@ -326,6 +326,7 @@ struct VerifyView: View {
         session.auto.append(await labWorkerRuns())
         session.auto.append(await appMenuHook())
         session.auto.append(await fullScreenOptIn())
+        session.auto.append(await uvSyncOptIn())
         session.auto.append(await hostCacheChecks())
         session.auto.append(await hostV1FetchChecks())
         session.auto.append(await appFossilAllowed())
@@ -744,6 +745,40 @@ struct VerifyView: View {
         let without = await AppMenuProbe.optIn(false, seconds: 15)
         outcome.passed = with == "on" && without == "off"
         outcome.detail = "with the meta: \(with); viewport-fit=cover alone: \(without)"
+        return outcome
+    }
+
+    /// Unversioned files sync only for a repository whose app asks (The One
+    /// Place, Dec 12: opt-in, never for all). The page's meta is read and
+    /// window.stone.features says "uv-sync"; an app's run is told
+    /// STONE_UV_SYNC and the last refusal; and Fossil's dry-run words for a
+    /// login without y (2.26 xfer.c, seen against a local server on
+    /// aarch64-1) are recognized, ordinary output not.
+    private func uvSyncOptIn() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "Only an app page with <meta name=\"stone-uv-sync\" content=\"on\"> gets its unversioned files synced, and a refused upload is said")
+        let with = await AppMenuProbe.uvOptIn(true, seconds: 15)
+        let without = await AppMenuProbe.uvOptIn(false, seconds: 15)
+        let pageOK = with == "uv-sync:on;menu,uv-sync" && without == "uv-sync:off;menu,uv-sync"
+
+        let refusedText = "Sent:             143          1          0          0\n"
+            + "Warning: uv-pull-only                                       \n"
+            + "         Unable to push unversioned content because you lack\n"
+            + "         sufficient permission on the server\n"
+            + "Round-trips: 0   Artifacts sent: 0  received: 0\n"
+        let quietText = "Round-trips: 1   Artifacts sent: 0  received: 0\n done, wire bytes sent: 349  received: 302  remote: localhost\n"
+        let words = RepoStore.uvUploadRefused(refusedText) != nil && RepoStore.uvUploadRefused(quietText) == nil
+
+        let on = PluginHost.Place(name: "uv-on", path: "/verify-uv-on.fossil", login: "stone-check", code: "")
+        let off = PluginHost.Place(name: "uv-off", path: "/verify-uv-off.fossil", login: "stone-check", code: "")
+        PluginHost.UVSyncState.shared.set(on.path, on: true, refused: "refused here")
+        PluginHost.UVSyncState.shared.set(off.path, on: false, refused: nil)
+        let envOn = PluginHost.environment(PluginHost.Context(home: on, others: []), method: "GET", path: "/", query: "", body: Data(), contentType: "")
+        let envOff = PluginHost.environment(PluginHost.Context(home: off, others: []), method: "GET", path: "/", query: "", body: Data(), contentType: "")
+        let envOK = envOn.contains("STONE_UV_SYNC=on") && envOn.contains("STONE_UV_SYNC_REFUSED=refused here")
+            && envOff.contains("STONE_UV_SYNC=off") && !envOff.contains { $0.hasPrefix("STONE_UV_SYNC_REFUSED=") }
+
+        outcome.passed = pageOK && words && envOK
+        outcome.detail = "with the meta: \(with); without: \(without); refusal words \(words ? "recognized" : "missed"); run environment \(envOK ? "ok" : "wrong")"
         return outcome
     }
 
@@ -1390,6 +1425,17 @@ final class AppMenuProbe: NSObject, WKScriptMessageHandler {
                                       seconds: seconds) { $0.optInRead }
         if !chrome.optInRead { return "no opt-in reading in \(Int(seconds)) s" }
         return chrome.fullScreen ? "on" : "off"
+    }
+
+    /// A page with or without <meta name="stone-uv-sync" content="on">:
+    /// what AppChrome read with the page's window.stone.features
+    /// ("uv-sync:on;menu,uv-sync"), or why there's no answer.
+    static func uvOptIn(_ meta: Bool, seconds: Double) async -> String {
+        let probe = AppMenuProbe()
+        let head = meta ? "<meta name=\"stone-uv-sync\" content=\"on\">" : ""
+        let chrome = await probe.load("<!doctype html><meta charset=\"utf-8\">\(head)<title>uv-sync probe</title><p>page",
+                                      seconds: seconds) { $0.uvRead != nil }
+        return chrome.uvRead ?? "no uv-sync reading in \(Int(seconds)) s"
     }
 
     private func load(_ html: String, seconds: Double, until done: (AppChrome) -> Bool) async -> AppChrome {

@@ -518,6 +518,9 @@ final class RepoStore: ObservableObject {
             syncSeconds: syncSeconds,
             skinPullSeconds: skinPullSeconds
         )
+        if self.repos.first(where: { $0.id == repo.id })?.uvSync == true {
+            annotated += "\n\n" + (try await syncUnversioned(repo, authURL: authURL, path: path))
+        }
         if verb == "pull" {
             // Read-only here: anything made on this phone can't go, and
             // that's a failure, never hidden behind the pull's success.
@@ -556,6 +559,64 @@ final class RepoStore: ObservableObject {
     nonisolated static func unsentRids(_ path: String) -> [Int] {
         FossilQuery.rows(path, "SELECT rid FROM unsent EXCEPT SELECT rid FROM private")
             .compactMap { $0.first.flatMap { Int($0) } }
+    }
+
+    /// The app whose repository this is asked for its unversioned files
+    /// (<meta name="stone-uv-sync" content="on">): kept, so every later
+    /// sync runs `uv sync` too, and the first one starts now. True once
+    /// asked; an app that stops asking leaves it (files it shared stay
+    /// shared).
+    func setUVSync(_ id: UUID) {
+        guard let idx = repos.firstIndex(where: { $0.id == id }), repos[idx].uvSync != true else { return }
+        repos[idx].uvSync = true
+        save()
+        PluginHost.UVSyncState.shared.set(fileURL(for: repos[idx]).path, on: true, refused: repos[idx].uvRefused)
+        syncAfterAppPost(repos[idx])
+    }
+
+    private func setUVRefused(_ id: UUID, _ why: String?) {
+        guard let idx = repos.firstIndex(where: { $0.id == id }) else { return }
+        PluginHost.UVSyncState.shared.set(fileURL(for: repos[idx]).path, on: repos[idx].uvSync == true, refused: why)
+        guard repos[idx].uvRefused != why else { return }
+        repos[idx].uvRefused = why
+        save()
+    }
+
+    /// An opted-in repository's unversioned files (Repo.uvSync), both ways:
+    /// `uv sync`, which a login without y (write unversioned) may run too,
+    /// as a pull. A plain sync or pull never carries them (Fossil 2.26
+    /// sync.c: only -u or the uv-sync setting), and `pull -u` fails with
+    /// "missing or incorrect password" from Stone's Fossil, so this is its
+    /// own step. Fossil drops an upload the server refuses without a word;
+    /// a dry run afterward still has it to send and says the server won't
+    /// take it. That is kept for the app (STONE_UV_SYNC_REFUSED) and fails
+    /// the sync, never hidden.
+    private func syncUnversioned(_ repo: Repo, authURL: String, path: String) async throws -> String {
+        HangLog.doing("uv sync \(repo.name)")
+        let result = await engine.run(["uv", "sync", authURL, "-R", path])
+        HangLog.doing("uv sync \(repo.name) done")
+        Self.logStall("uv sync \(repo.name)", result)
+        // Fossil's own output stays out of the sync's log: a status is read
+        // from that log (status(forOutput:)), and words such as "not
+        // authorized" from this step would retell the main sync's result.
+        guard result.succeeded else {
+            let first = result.output.split(separator: "\n").first.map(String.init) ?? ""
+            throw StoreError.fossil("\(repo.name)'s unversioned files didn't sync (\(first)).")
+        }
+        let check = await engine.run(["uv", "sync", "-n", "-v", authURL, "-R", path])
+        guard check.succeeded else { return "Unversioned files synced; whether all of this phone's went up isn't known." }
+        let refused = Self.uvUploadRefused(check.output)
+        setUVRefused(repo.id, refused)
+        if let refused { throw StoreError.fossil(refused) }
+        return "Unversioned files synced."
+    }
+
+    /// The words a dry-run `uv sync -n -v` prints when files made here are
+    /// still unsent because the server refuses this login's upload (Fossil
+    /// 2.26 xfer.c "uv-pull-only"), as Stone says them; nil otherwise.
+    nonisolated static func uvUploadRefused(_ output: String) -> String? {
+        guard output.range(of: "Unable to push unversioned content", options: .caseInsensitive) != nil else { return nil }
+        return "The server won't take files an app shared from this phone: this login lacks write-unversioned (y) there."
     }
 
     private func setReadOnly(_ id: UUID, _ readOnly: Bool, holding: [Int]) {
