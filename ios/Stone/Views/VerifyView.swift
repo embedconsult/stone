@@ -847,6 +847,10 @@ struct VerifyView: View {
             ["ticket", "set", String(repeating: "a", count: 40), "username", "x"], ["ticket", "add", "title"],
             ["ticket", "add", "title", "t", "--uuid-override", "abc"], ["ticket", "list"], ["ticket", "history", "abc"],
             ["ticket", "set", String(repeating: "a", count: 40), "title", "-x"],
+            // --glob: uv ls only, with a value that isn't an option.
+            ["uv", "list", "--glob", "events/*"], ["uv", "cat", "--glob", "events/*"], ["sql", "--glob", "x"],
+            ["uv", "add", "{file}", "--as", "x", "--glob", "x"], ["uv", "ls", "--glob", "--vfs"],
+            ["uv", "ls", "--glob"], ["uv", "ls", "--glob=events/*"],
         ]
         let allowed: [[String]] = [
             ["sql", "--readonly"], ["sq"], ["test-markdown-render", "--safe", "-"], ["sha3sum", "{file}"],
@@ -858,6 +862,10 @@ struct VerifyView: View {
              "--uuid-override", String(repeating: "b", count: 40), "-q"],
             ["ticket", "set", String(repeating: "b", count: 40), "title", "T", "comment", "guid: x", "-q"],
             ["ticket", "set", String(repeating: "b", count: 40), "+icomment", "sha3: " + String(repeating: "c", count: 64), "-q"],
+            // Airport Game's event log, as f112 calls it (event_log.cr).
+            ["uv", "ls", "--glob", "events/*"],
+            ["uv", "cat", "events/00000001-0a1b2c3d.json", "events/00000002-4e5f6a7b.json"],
+            ["uv", "add", "{file}", "--as", "events/00000003-8c9d0e1f.json"],
         ]
         let letThrough = refused.filter { PluginHost.refusal($0, login: login) == nil }
         let stopped = allowed.filter { PluginHost.refusal($0, login: login) != nil }
