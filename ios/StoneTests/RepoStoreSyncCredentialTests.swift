@@ -157,6 +157,52 @@ final class RepoStoreSyncCredentialTests: XCTestCase {
         }
     }
 
+    // MARK: - Standby server (Dec 13)
+
+    /// Exact output of Stone's bridge (Fossil 2.26) on aarch64-1, Dec 13:
+    /// a sync to a port nothing listens on.
+    func testStandbyTriedWhenServerUnreachable() {
+        let down = "cannot connect to host 127.0.0.1:48312\n"
+            + "Round-trips: 0   Artifacts sent: 0  received: 0\n"
+            + "Sync done, wire bytes sent: 0  received: 0  remote: \n"
+        XCTAssertTrue(RepoStore.shouldTryStandby(down))
+    }
+
+    /// Same server, wrong password: a refusal, which a second server
+    /// wouldn't change.
+    func testStandbyNotTriedOnRefusedLogin() {
+        let refused = "Error: login failed\n"
+            + "Round-trips: 1   Artifacts sent: 0  received: 0\n"
+            + "Sync done, wire bytes sent: 3082  received: 284  remote: 127.0.0.1\n"
+        XCTAssertFalse(RepoStore.shouldTryStandby(refused))
+        XCTAssertFalse(RepoStore.shouldTryStandby("Round-trips: 1   Artifacts sent: 0  received: 2\n"))
+    }
+
+    /// The standby has none of the main server's logins: pulled anonymously.
+    func testStandbyURLKeepsPathDropsLogin() {
+        XCTAssertEqual(RepoStore.standbyURL("https://stone@ollama.openbeagle.org/stone", standby: "https://standby.example"),
+                       "https://standby.example/stone")
+        XCTAssertEqual(RepoStore.standbyURL("https://stone:secret@ollama.openbeagle.org/stone", standby: "http://10.0.0.2:8080/"),
+                       "http://10.0.0.2:8080/stone")
+        XCTAssertNil(RepoStore.standbyURL("https://stone@ollama.openbeagle.org/stone", standby: ""))
+        XCTAssertNil(RepoStore.standbyURL("https://stone@ollama.openbeagle.org/stone", standby: "not a url"))
+        XCTAssertNil(RepoStore.standbyURL("https://stone@ollama.openbeagle.org/stone", standby: "https://OLLAMA.openbeagle.org"))
+    }
+
+    /// Exact answer of Stone's bridge to an anonymous pull a server won't
+    /// serve (aarch64-1, Dec 13): a standby failure, never this login's
+    /// password.
+    func testStandbyRefusalIsNotTheUsersLogin() {
+        let refused = "Error: not authorized to read\n"
+            + "Round-trips: 1   Artifacts sent: 0  received: 0\n"
+            + "Pull done, wire bytes sent: 310  received: 296  remote: 127.0.0.1\n"
+        let why = RepoStore.standbyFailure(refused, host: "standby.example")
+        XCTAssertTrue(why.contains("anonymous"))
+        XCTAssertFalse(why.lowercased().contains("password"))
+        let status = RepoStore.status(for: RepoStore.StoreError.standby(why + "\n\n" + refused))
+        XCTAssertEqual(status, .failure(why))
+    }
+
     // MARK: - detectLocalSQLiteFailure (ticket f0c612c027)
 
     /// The exact bug: this LOCAL SQLite authorizer message contains "not
