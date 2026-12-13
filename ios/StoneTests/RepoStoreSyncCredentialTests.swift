@@ -157,6 +157,37 @@ final class RepoStoreSyncCredentialTests: XCTestCase {
         }
     }
 
+    // MARK: - Standby server (Dec 13)
+
+    /// Exact output of Stone's bridge (Fossil 2.26) on aarch64-1, Dec 13:
+    /// a sync to a port nothing listens on.
+    func testStandbyTriedWhenServerUnreachable() {
+        let down = "cannot connect to host 127.0.0.1:48312\n"
+            + "Round-trips: 0   Artifacts sent: 0  received: 0\n"
+            + "Sync done, wire bytes sent: 0  received: 0  remote: \n"
+        XCTAssertTrue(RepoStore.shouldTryStandby(down))
+    }
+
+    /// Same server, wrong password: a refusal, which a second server
+    /// wouldn't change.
+    func testStandbyNotTriedOnRefusedLogin() {
+        let refused = "Error: login failed\n"
+            + "Round-trips: 1   Artifacts sent: 0  received: 0\n"
+            + "Sync done, wire bytes sent: 3082  received: 284  remote: 127.0.0.1\n"
+        XCTAssertFalse(RepoStore.shouldTryStandby(refused))
+        XCTAssertFalse(RepoStore.shouldTryStandby("Round-trips: 1   Artifacts sent: 0  received: 2\n"))
+    }
+
+    func testStandbyURLKeepsLoginAndPath() {
+        XCTAssertEqual(RepoStore.standbyURL("https://stone@ollama.openbeagle.org/stone", standby: "https://standby.example"),
+                       "https://stone@standby.example/stone")
+        XCTAssertEqual(RepoStore.standbyURL("https://stone@ollama.openbeagle.org/stone", standby: "http://10.0.0.2:8080/"),
+                       "http://stone@10.0.0.2:8080/stone")
+        XCTAssertNil(RepoStore.standbyURL("https://stone@ollama.openbeagle.org/stone", standby: ""))
+        XCTAssertNil(RepoStore.standbyURL("https://stone@ollama.openbeagle.org/stone", standby: "not a url"))
+        XCTAssertNil(RepoStore.standbyURL("https://stone@ollama.openbeagle.org/stone", standby: "https://OLLAMA.openbeagle.org"))
+    }
+
     // MARK: - detectLocalSQLiteFailure (ticket f0c612c027)
 
     /// The exact bug: this LOCAL SQLite authorizer message contains "not

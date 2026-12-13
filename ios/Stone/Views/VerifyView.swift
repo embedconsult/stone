@@ -327,6 +327,7 @@ struct VerifyView: View {
         session.auto.append(await appMenuHook())
         session.auto.append(await fullScreenOptIn())
         session.auto.append(await uvSyncOptIn())
+        session.auto.append(await standbyServer())
         session.auto.append(await hostCacheChecks())
         session.auto.append(await hostV1FetchChecks())
         session.auto.append(await appFossilAllowed())
@@ -787,6 +788,34 @@ struct VerifyView: View {
 
         outcome.passed = pageOK && words && envOK && kept
         outcome.detail = "with the meta: \(with); without: \(without); refusal words \(words ? "recognized" : "missed"); run environment \(envOK ? "ok" : "wrong"); sync with a refused upload \(kept ? "still a success" : "marked failed"); an opted-in repository brings all its unversioned files"
+        return outcome
+    }
+
+    /// Settings' Standby Server (Jason Dec 13: "Will Stone add support for
+    /// additional servers?"): a sync moves to it only when the main server
+    /// can't be reached, never on a refused login, and keeps the
+    /// repository's login and path. The unreachable case is Stone's own
+    /// Fossil against a closed port on this phone; the refusal is Fossil's
+    /// answer to a wrong password, as Stone's bridge got it from a local
+    /// server on aarch64-1 (Dec 13).
+    private func standbyServer() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "With a standby server set, a sync moves to it only when the main server can't be reached, never on a refused login")
+        let repo = FileManager.default.temporaryDirectory
+            .appendingPathComponent("verify-standby-\(UUID().uuidString).fossil").path
+        defer { try? FileManager.default.removeItem(atPath: repo) }
+        _ = await FossilEngine.shared.run(["init", repo])
+        let down = await FossilEngine.shared.run(["sync", "http://stone:x@127.0.0.1:1/stone", "-R", repo], idleLimit: 10)
+        let moves = RepoStore.shouldTryStandby(down.output)
+        let refused = "Error: login failed\nRound-trips: 1   Artifacts sent: 0  received: 0\n"
+        let stays = !RepoStore.shouldTryStandby(refused)
+        let mapped = RepoStore.standbyURL("https://stone@ollama.openbeagle.org/stone", standby: " https://standby.example ")
+        let mapOK = mapped == "https://stone@standby.example/stone"
+            && RepoStore.standbyURL("https://stone@ollama.openbeagle.org/stone", standby: "") == nil
+            && RepoStore.standbyURL("https://stone@ollama.openbeagle.org/stone", standby: "https://ollama.openbeagle.org") == nil
+        let set = (UserDefaults.standard.string(forKey: RepoStore.standbyHostKey) ?? "").trimmingCharacters(in: .whitespaces)
+        outcome.passed = moves && stays && mapOK
+        outcome.detail = "server down: \(moves ? "moves" : "stays") (\(RepoStore.detectConnectionFailure(down.output) ?? "no connection failure seen")); "
+            + "login refused: \(stays ? "stays" : "moves"); address: \(mapped ?? "none"); standby set: \(set.isEmpty ? "none" : set)"
         return outcome
     }
 
