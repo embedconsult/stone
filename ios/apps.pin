@@ -16,8 +16,8 @@
 #   inventory  HTTPS address of the release's file list (release.txt)
 #
 # Hello stays in ios/Stone/Apps/hello, in source.
-# The Console: ocx-console's public wasm release, with the Lab, the ⋯ menu and moving Lab charts (accepted in post d683d373cb).
-console ocx-console e1698e438fd8fab4b9628b088e73fa4862a487e7 e1db5b2f26e48c92535d1fc7b15b855b6e38a99597e3953594049deb8836c83f 41fa7bdbddc00446c679652fac7d85f874cadae8f423d1356bf29962ab75d072 https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/e1db5b2f26e4/app.wasm https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/e1db5b2f26e4/release.txt
+# The Console: ocx-console's public wasm release, with the Lab, the ⋯ menu, moving Lab charts, and full screen by stone-full-screen meta (accepted Dec 13, ocx-console 5ab5ff85c2).
+console ocx-console e1698e438fd8fab4b9628b088e73fa4862a487e7 65e2531b4ade76bed11585cdd0958f49b362e2a43b5de6cdd667c379bb46e8ab c7c054219722ce22b9c9b056d2632f8ec56438a57b235fce6419d51721e93458 https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/65e2531b4ade/app.wasm https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/65e2531b4ade/release.txt
 
 # Baseball Beagle: the scorer, practice mode, asks for full screen; adds catcher's interference, foul bunt, pitch type and zone, time and run limits, scorer's calls (accepted Dec 12).
 baseball-beagle baseball-beagle 1ac36d7e6c75befd23e722595e397bc1d91abdf6 6a527bf9e15c2cdaff1fad5ebc2e5b7b42c7c7944eaa53b086d92462e1a73644 fd51112ff9f934c1bff0af3b832a2ea54e8543f3e8f4babdade72fa98b2d38ac https://ollama.openbeagle.org/baseball-beagle/ext/ocx2-cgi/wasm/baseball-beagle/6a527bf9e15c/app.wasm https://ollama.openbeagle.org/baseball-beagle/ext/ocx2-cgi/wasm/baseball-beagle/6a527bf9e15c/release.txt
