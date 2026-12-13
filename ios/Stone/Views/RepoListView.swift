@@ -316,9 +316,8 @@ struct SyncResultView: View {
                     }
                 }
                 Section("Fossil output") {
-                    Text(record.log.isEmpty ? "(no output captured)" : record.log)
-                        .font(.system(.footnote, design: .monospaced))
-                        .textSelection(.enabled)
+                    LogText(text: record.log.isEmpty ? "(no output captured)" : record.log,
+                            font: .system(.footnote, design: .monospaced))
                 }
             }
             .navigationTitle(repoName)

@@ -180,7 +180,7 @@ struct VerifyView: View {
                         VStack(alignment: .leading) {
                             Text(outcome.name)
                             if !outcome.detail.isEmpty {
-                                Text(outcome.detail).font(.caption).foregroundStyle(.secondary)
+                                LogText(text: outcome.detail, font: .caption).foregroundStyle(.secondary)
                             }
                         }
                     }
