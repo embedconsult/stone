@@ -86,7 +86,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Standby Server")
                 } footer: {
-                    Text("A second server with the same repositories at the same paths. When a repository's server can't be reached, Stone syncs it with this one, using the same login and password, and its sync result says so. A refused login never moves to the standby. Empty: off.")
+                    Text("A read-only copy of your server, with the same repositories at the same paths. When a repository's server can't be reached, Stone pulls it from this one without signing in, and its sync result says so. Posts and check-ins made on this phone wait for the main server. A refused login never moves to the standby. Empty: off.")
                 }
                 Section {
                     Toggle("Maintainer Request Alerts", isOn: $notificationsEnabled)

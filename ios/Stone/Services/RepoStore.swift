@@ -105,10 +105,9 @@ final class RepoStore: ObservableObject {
     private let engine = FossilEngine.shared
     private let fileManager = FileManager.default
     private var loggedFaults: Set<String> = []
-    /// The standby remote (no password) each repository's last sync used,
-    /// when the main server couldn't be reached; absent after a sync with
-    /// the main server. Checks after the sync ask the same server.
-    private var standbyUsed: [UUID: String] = [:]
+    /// Repositories whose last sync pulled from the standby server because
+    /// the main one couldn't be reached: nothing from this phone was sent.
+    private var standbyUsed: Set<UUID> = []
 
     init() {
         load()
@@ -303,7 +302,10 @@ final class RepoStore: ObservableObject {
             let output = try await runSync(repo, trigger: trigger)
             let status = Self.status(forOutput: output)
             record(status, trigger: trigger, log: output, for: repo.id)
-            if case .success = status { await confirmAppPosts(repo, pending, trigger: trigger, log: output) }
+            // A pull from the standby sent nothing: its posts wait, unasked.
+            if case .success = status, !standbyUsed.contains(repo.id) {
+                await confirmAppPosts(repo, pending, trigger: trigger, log: output)
+            }
             return output
         } catch {
             var log = error.localizedDescription
@@ -336,7 +338,7 @@ final class RepoStore: ObservableObject {
     /// (a refused login, a local fault) is never overwritten.
     func confirmAppPosts(_ repo: Repo, _ pending: [String], trigger: SyncTrigger, log: String) async {
         let key = repo.fileName
-        guard !pending.isEmpty, let remote = standbyUsed[repo.id] ?? repo.remoteURL, !remote.isEmpty,
+        guard !pending.isEmpty, let remote = repo.remoteURL, !remote.isEmpty,
               let session = RemoteSession(remoteURL: remote, password: CredentialStore.password(for: repo.id)) else { return }
         var missing: [String] = []
         for hash in pending {
@@ -428,6 +430,9 @@ final class RepoStore: ObservableObject {
             if let reason = detectAuthFailure(message) { return .authFailed(reason) }
             if let reason = detectConnectionFailure(message) { return .failure(reason) }
         }
+        if case .standby(let message)? = error as? StoreError {
+            return .failure(message.components(separatedBy: "\n\n").first ?? message)
+        }
         return .failure(error.localizedDescription)
     }
 
@@ -438,10 +443,11 @@ final class RepoStore: ObservableObject {
         let password = CredentialStore.password(for: repo.id)
         var authURL = try Self.urlWithPassword(remote, password: password)
         let path = fileURL(for: repo).path
-        standbyUsed[repo.id] = nil
+        standbyUsed.remove(repo.id)
         // Which server this sync used, said first in its log when it wasn't
-        // the main one.
+        // the main one; the standby's host when it was.
         var server = ""
+        var standbyHost: String?
 
         var ticketConfigPullSeconds: TimeInterval?
         var skinPullSeconds: TimeInterval?
@@ -459,21 +465,26 @@ final class RepoStore: ObservableObject {
         Self.logStall("\(verb) \(repo.name)", result)
         var syncSeconds = Date().timeIntervalSince(syncStartedAt)
 
-        // The main server couldn't be reached (never a refusal): the same
-        // repository, login and password at the standby host, if one is set.
+        // The main server couldn't be reached (never a refusal): pull the
+        // same repository from the standby host, if one is set. The standby
+        // is a read-only mirror without the server's logins (BQ2, Dec 13),
+        // so the pull is anonymous and nothing from this phone is sent.
         if Self.shouldTryStandby(result.output),
            let standby = Self.standbyURL(remote, standby: UserDefaults.standard.string(forKey: Self.standbyHostKey) ?? "") {
             let why = Self.detectConnectionFailure(result.output) ?? "the server never answered"
             let host = URLComponents(string: standby)?.host ?? standby
-            authURL = try Self.urlWithPassword(standby, password: password)
+            verb = "pull"
+            authURL = standby
             syncStartedAt = Date()
-            HangLog.doing("\(verb) \(repo.name) with standby")
-            result = await engine.run([verb, authURL, "-R", path])
-            HangLog.doing("\(verb) \(repo.name) with standby done")
-            Self.logStall("\(verb) \(repo.name) with standby", result)
+            HangLog.doing("pull \(repo.name) from standby")
+            result = await engine.run(["pull", authURL, "-R", path])
+            HangLog.doing("pull \(repo.name) from standby done")
+            Self.logStall("pull \(repo.name) from standby", result)
             syncSeconds += Date().timeIntervalSince(syncStartedAt)
-            standbyUsed[repo.id] = standby
-            server = "The main server couldn't be reached (\(why)), so Stone synced with standby \(host).\n\n"
+            standbyUsed.insert(repo.id)
+            standbyHost = host
+            server = "The main server couldn't be reached (\(why)), so Stone pulled from standby \(host), a read-only copy. "
+                + "Posts and check-ins made on this phone wait for the main server.\n\n"
         }
 
         if verb == "sync", Self.refusedWrite(result.output) {
@@ -509,7 +520,7 @@ final class RepoStore: ObservableObject {
             HangLog.doing("\(verb) \(repo.name) done")
             Self.logStall("\(verb) \(repo.name)", result)
             syncSeconds += Date().timeIntervalSince(syncStartedAt)
-        } else if result.succeeded, Self.isConfigPullDue(lastPullAt: repo.lastTicketConfigPullAt) {
+        } else if result.succeeded, standbyHost == nil, Self.isConfigPullDue(lastPullAt: repo.lastTicketConfigPullAt) {
             // Not broken, but ticket config also carries report/edit setup
             // that can legitimately drift without ever producing a sync
             // error -- refresh it at most once a day so that isn't silently
@@ -527,10 +538,19 @@ final class RepoStore: ObservableObject {
                 syncSeconds: syncSeconds,
                 skinPullSeconds: nil
             )
+            if let standbyHost {
+                // The standby's refusal is about its anonymous access, never
+                // this login's password: said as its own failure.
+                throw StoreError.standby(Self.standbyFailure(result.output, host: standbyHost) + "\n\n" + lastSyncLog)
+            }
             throw StoreError.fossil(lastSyncLog)
         }
+        if let standbyHost, Self.detectAuthFailure(result.output) != nil {
+            lastSyncLog = server + result.output
+            throw StoreError.standby(Self.standbyFailure(result.output, host: standbyHost) + "\n\n" + lastSyncLog)
+        }
 
-        if Self.isConfigPullDue(lastPullAt: repo.lastSkinPullAt) {
+        if standbyHost == nil, Self.isConfigPullDue(lastPullAt: repo.lastSkinPullAt) {
             let pullStartedAt = Date()
             await pullSkinConfig(authURL: authURL, path: path)
             skinPullSeconds = Date().timeIntervalSince(pullStartedAt)
@@ -543,6 +563,13 @@ final class RepoStore: ObservableObject {
             syncSeconds: syncSeconds,
             skinPullSeconds: skinPullSeconds
         )
+        if standbyHost != nil {
+            // Pulled from the standby: this login's own access is unknown
+            // here, so its read-only mark and held items stay as they were.
+            lastSyncLog = annotated
+            lastSyncReceivedCounts[repo.id] = Self.parseArtifactCounts(result.output)?.received ?? 0
+            return annotated
+        }
         if self.repos.first(where: { $0.id == repo.id })?.uvSync == true {
             annotated += "\n\n" + (await syncUnversioned(repo, authURL: authURL, path: path))
         }
@@ -760,9 +787,11 @@ final class RepoStore: ObservableObject {
     /// the same paths (BQ2's node on another cloud, Dec 13), or "" for none.
     nonisolated static let standbyHostKey = "standbyHost"
 
-    /// The repository's remote at the standby host: scheme, host and port
-    /// from `standby`; login, path and query from `remote`. nil when no
-    /// standby is set, it isn't a URL, or it is the main server itself.
+    /// The repository's remote at the standby host, with no login: scheme,
+    /// host and port from `standby`; path and query from `remote`. The
+    /// standby has none of the main server's logins (BQ2, Dec 13), so it is
+    /// pulled anonymously. nil when no standby is set, it isn't a URL, or
+    /// it is the main server itself.
     nonisolated static func standbyURL(_ remote: String, standby: String) -> String? {
         let text = standby.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, let to = URLComponents(string: text), let scheme = to.scheme, let host = to.host, !host.isEmpty,
@@ -771,7 +800,23 @@ final class RepoStore: ObservableObject {
         comps.scheme = scheme
         comps.host = host
         comps.port = to.port
+        comps.user = nil
+        comps.password = nil
         return comps.string
+    }
+
+    /// Why a pull from the standby gave nothing, in words that never blame
+    /// this login's password: the pull was anonymous. Fossil's answer to an
+    /// anonymous pull the server won't serve is "Error: not authorized to
+    /// read" (Stone's bridge against a local server, aarch64-1, Dec 13).
+    nonisolated static func standbyFailure(_ output: String, host: String) -> String {
+        let start = "The main server couldn't be reached, and standby \(host) "
+        if detectAuthFailure(output) != nil {
+            return start + "doesn't let an anonymous pull read this repository. Nothing changed on this phone; posts and check-ins wait for the main server."
+        }
+        let why = detectConnectionFailure(output) ?? detectStall(output)
+            ?? output.split(separator: "\n").first.map(String.init) ?? "gave no answer"
+        return start + "couldn't be used either (\(why)). Posts and check-ins wait for the main server."
     }
 
     /// Whether a sync's output is the main server not being reached, and
@@ -886,12 +931,17 @@ final class RepoStore: ObservableObject {
         case noRemote
         case passwordNeedsUsername
         case offline
+        /// The main server couldn't be reached and the standby didn't give
+        /// a pull: the reason, then the log. Never a refused login of the
+        /// user's, since the standby is pulled anonymously.
+        case standby(String)
 
         var errorDescription: String? {
             switch self {
             case .fossil(let msg): return msg.isEmpty ? "Fossil command failed." : msg
             case .noRemote: return "This repository has no remote configured."
             case .offline: return "This phone is offline."
+            case .standby(let msg): return msg
             case .passwordNeedsUsername:
                 return "A password needs a username in the remote URL first — e.g. https://user@host/repo, not just https://host/repo."
             }

@@ -178,14 +178,29 @@ final class RepoStoreSyncCredentialTests: XCTestCase {
         XCTAssertFalse(RepoStore.shouldTryStandby("Round-trips: 1   Artifacts sent: 0  received: 2\n"))
     }
 
-    func testStandbyURLKeepsLoginAndPath() {
+    /// The standby has none of the main server's logins: pulled anonymously.
+    func testStandbyURLKeepsPathDropsLogin() {
         XCTAssertEqual(RepoStore.standbyURL("https://stone@ollama.openbeagle.org/stone", standby: "https://standby.example"),
-                       "https://stone@standby.example/stone")
-        XCTAssertEqual(RepoStore.standbyURL("https://stone@ollama.openbeagle.org/stone", standby: "http://10.0.0.2:8080/"),
-                       "http://stone@10.0.0.2:8080/stone")
+                       "https://standby.example/stone")
+        XCTAssertEqual(RepoStore.standbyURL("https://stone:secret@ollama.openbeagle.org/stone", standby: "http://10.0.0.2:8080/"),
+                       "http://10.0.0.2:8080/stone")
         XCTAssertNil(RepoStore.standbyURL("https://stone@ollama.openbeagle.org/stone", standby: ""))
         XCTAssertNil(RepoStore.standbyURL("https://stone@ollama.openbeagle.org/stone", standby: "not a url"))
         XCTAssertNil(RepoStore.standbyURL("https://stone@ollama.openbeagle.org/stone", standby: "https://OLLAMA.openbeagle.org"))
+    }
+
+    /// Exact answer of Stone's bridge to an anonymous pull a server won't
+    /// serve (aarch64-1, Dec 13): a standby failure, never this login's
+    /// password.
+    func testStandbyRefusalIsNotTheUsersLogin() {
+        let refused = "Error: not authorized to read\n"
+            + "Round-trips: 1   Artifacts sent: 0  received: 0\n"
+            + "Pull done, wire bytes sent: 310  received: 296  remote: 127.0.0.1\n"
+        let why = RepoStore.standbyFailure(refused, host: "standby.example")
+        XCTAssertTrue(why.contains("anonymous"))
+        XCTAssertFalse(why.lowercased().contains("password"))
+        let status = RepoStore.status(for: RepoStore.StoreError.standby(why + "\n\n" + refused))
+        XCTAssertEqual(status, .failure(why))
     }
 
     // MARK: - detectLocalSQLiteFailure (ticket f0c612c027)
