@@ -134,6 +134,60 @@ struct SettingsView: View {
     }
 }
 
+/// A log shown as text: its last 20 KB at first, the rest on "Show all",
+/// in pieces of 20 KB each laid out on its own. One Text holding a whole
+/// log can take the main thread for a second while it is laid out: a 1 s
+/// hang on Jason's phone, mostly CoreText layout inside the CoreAnimation
+/// commit (Stone build 151, Dec 13, 4:46 PM). Used by the Hang Log, a
+/// sync's result, and a Verify row's detail. Copy still takes the whole log.
+struct LogText: View {
+    let text: String
+    var font: Font = .footnote.monospaced()
+    @State private var all = false
+    nonisolated static let limit = 20_000
+
+    var body: some View {
+        let pieces = all ? Self.pieces(text) : [Self.tail(text)]
+        LazyVStack(alignment: .leading, spacing: 0) {
+            if !all, text.utf8.count > Self.limit {
+                Button("Show all \(ByteCountFormatter.string(fromByteCount: Int64(text.utf8.count), countStyle: .file))") { all = true }
+                    .font(.footnote)
+                    .padding(.bottom, 6)
+            }
+            ForEach(pieces.indices, id: \.self) { i in
+                Text(pieces[i]).font(font).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    /// The last `limit` bytes, from the first whole line in them.
+    nonisolated static func tail(_ text: String, limit: Int = limit) -> String {
+        guard text.utf8.count > limit else { return text }
+        var end = String(decoding: text.utf8.suffix(limit), as: UTF8.self)
+        if let newline = end.firstIndex(of: "\n") { end = String(end[end.index(after: newline)...]) }
+        return "… earlier lines hidden …\n" + end
+    }
+
+    /// The whole text in pieces of about `limit` bytes, split at lines.
+    nonisolated static func pieces(_ text: String, limit: Int = limit) -> [String] {
+        var out: [String] = []
+        var piece = ""
+        var size = 0
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            if size > 0, size + line.utf8.count > limit {
+                out.append(piece)
+                piece = ""
+                size = 0
+            }
+            piece += (size == 0 ? "" : "\n") + String(line)
+            size += line.utf8.count + 1
+        }
+        out.append(piece)
+        return out
+    }
+}
+
 /// Each time Stone stopped answering for a second or more, with what it
 /// had been doing just before (HangLog). Copy pastes it whole.
 private struct HangLogView: View {
@@ -141,10 +195,7 @@ private struct HangLogView: View {
 
     var body: some View {
         ScrollView {
-            Text(text.isEmpty ? "No hangs noted yet." : text)
-                .font(.footnote.monospaced())
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            LogText(text: text.isEmpty ? "No hangs noted yet." : text)
                 .padding()
         }
         .navigationTitle("Hang Log")

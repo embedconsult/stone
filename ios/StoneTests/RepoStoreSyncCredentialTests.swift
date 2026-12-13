@@ -368,4 +368,23 @@ final class RepoStoreSyncCredentialTests: XCTestCase {
         XCTAssertTrue(annotated.contains("ticket-config pull skipped"))
         XCTAssertTrue(annotated.contains("skin pull skipped"))
     }
+
+    // MARK: - LogText (hang report, build 151, Dec 13)
+
+    func testLogTextTailKeepsWholeLinesUnderTheLimit() {
+        let log = (1...5000).map { "line \($0) of the sync log" }.joined(separator: "\n")
+        let tail = LogText.tail(log)
+        XCTAssertLessThanOrEqual(tail.utf8.count, LogText.limit + 40)
+        XCTAssertTrue(tail.hasPrefix("… earlier lines hidden …\nline "))
+        XCTAssertTrue(tail.hasSuffix("line 5000 of the sync log"))
+        XCTAssertEqual(LogText.tail("short"), "short")
+    }
+
+    func testLogTextPiecesRejoinToTheWholeLog() {
+        let log = (1...5000).map { "line \($0) of the sync log" }.joined(separator: "\n") + "\n\nlast"
+        let pieces = LogText.pieces(log)
+        XCTAssertGreaterThan(pieces.count, 1)
+        XCTAssertTrue(pieces.allSatisfy { $0.utf8.count <= LogText.limit })
+        XCTAssertEqual(pieces.joined(separator: "\n"), log)
+    }
 }
