@@ -76,3 +76,39 @@ final class FossilEngineServerTests: XCTestCase {
         return rc == 0
     }
 }
+
+/// console_host.query's bind(): bare "?" binds in order; numbered and
+/// named parameters are refused, not spliced ("?1" + "3" was "31").
+/// Kept in this file because a new test file needs project entries.
+final class PluginHostBindTests: XCTestCase {
+    func testBareQuestionMarksBindInOrder() {
+        XCTAssertEqual(try PluginHost.bind("SELECT * FROM t WHERE a = ? AND b = ? LIMIT ?", ["x", "it's", "3"]).get(),
+                       "SELECT * FROM t WHERE a = 'x' AND b = 'it''s' LIMIT 3")
+    }
+
+    func testNumberedParameterIsRefused() {
+        guard case .failure(let refusal) = PluginHost.bind("SELECT * FROM post LIMIT CAST(?1 AS INTEGER)", ["3"]) else {
+            return XCTFail("?1 was spliced, not refused")
+        }
+        XCTAssertTrue(refusal.message.contains("?1"), refusal.message)
+    }
+
+    func testNamedParametersAreRefused() {
+        for sql in ["SELECT :n", "SELECT @n", "SELECT $n", "SELECT * FROM t WHERE a=:name"] {
+            if case .success(let text) = PluginHost.bind(sql, ["1"]) {
+                XCTFail("\(sql) bound as \(text)")
+            }
+        }
+    }
+
+    func testMarksInsideQuotesAndCommentsAreLeftAlone() {
+        let sql = "SELECT '?1 :n', \"@n\", [$n], `?` FROM t -- ?2 :x\nWHERE json_extract(v, '$.a') = ? /* :y ?3 */"
+        XCTAssertEqual(try PluginHost.bind(sql, ["z"]).get(),
+                       "SELECT '?1 :n', \"@n\", [$n], `?` FROM t -- ?2 :x\nWHERE json_extract(v, '$.a') = 'z' /* :y ?3 */")
+    }
+
+    func testDollarInsideANameIsNotAParameter() {
+        XCTAssertEqual(try PluginHost.bind("SELECT a$b FROM t WHERE c = ?", ["1"]).get(),
+                       "SELECT a$b FROM t WHERE c = 1")
+    }
+}
