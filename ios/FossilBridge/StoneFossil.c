@@ -886,6 +886,7 @@ static int query_buf_append_base64(char **b, size_t *l, size_t *c, const unsigne
     }
     return 0;
 }
+static void shell_content(sqlite3_context *ctx, int argc, sqlite3_value **argv);
 static int query_read(const char *repo_path, const char *sql, char **out_text, char **why, int app) {
     sqlite3 *db = NULL;
     /* Read-only + no-mutex, same reasoning as the caller this replaces: this
@@ -900,6 +901,12 @@ static int query_read(const char *repo_path, const char *sql, char **out_text, c
     sqlite3_busy_timeout(db, STONE_QUERY_BUSY_MS);
     /* An app's SQL reaches only this file (no ATTACH). */
     if (app) sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, 0);
+    /* ...and has Fossil's content(), as an app's `fossil sql` does and the
+     * server's query does, so the same SQL works on the phone: swk-ai's
+     * thread and image views read hex(content(uuid)) and answered 503
+     * ("no such function: content", wasm-runtime W.25b, Dec 13). It only
+     * reads, on this read-only connection. */
+    if (app) sqlite3_create_function(db, "content", 1, SQLITE_UTF8, NULL, shell_content, NULL, NULL);
 
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK || stmt == NULL) {

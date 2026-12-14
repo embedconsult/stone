@@ -135,3 +135,55 @@ final class PluginHostBindTests: XCTestCase {
         XCTAssertEqual(try PluginHost.bind("-- note\r\nSELECT ?", ["3"]).get(), "-- note\r\nSELECT 3")
     }
 }
+
+/// console_host.query's connection has Fossil's content(), as an app's
+/// `fossil sql` does: swk-ai reads hex(content(uuid)) for thread bodies and
+/// images, and got "no such function: content" on the phone (W.25b).
+final class AppQueryContentTests: XCTestCase {
+    func testAppQueryReadsACheckInWithContent() async throws {
+        let path = NSTemporaryDirectory() + "stone-test-content-\(UUID().uuidString).fossil"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let made = await FossilEngine.shared.run(["init", path])
+        XCTAssertTrue(made.succeeded, made.output)
+        let checkIn = "(SELECT objid FROM event WHERE type='ci' LIMIT 1)"
+
+        let text = try FossilQuery.read(path, "SELECT CAST(content(uuid) AS TEXT) FROM blob WHERE rid=\(checkIn)").get()
+        XCTAssertTrue(text.first?.first?.contains("D 20") == true, "\(text)")
+
+        // swk-ai's own form: hex() text, decoded by the app.
+        let hex = try FossilQuery.read(path, "SELECT hex(content(uuid)) FROM blob WHERE rid=\(checkIn)").get()
+        XCTAssertTrue(hex.first?.first?.hasPrefix("4420") == true, "\(hex)")   // "D "
+    }
+
+    func testUnknownNameGivesNull() throws {
+        let path = NSTemporaryDirectory() + "stone-test-content-\(UUID().uuidString).fossil"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let made = FossilEngine.shared.runNow(["init", path])
+        XCTAssertTrue(made.succeeded, made.output)
+        XCTAssertEqual(try FossilQuery.read(path, "SELECT content('ffff') IS NULL").get(), [["1"]])
+    }
+
+    /// A wiki edit stores the page's first version as a delta of the new
+    /// one, so content() has to apply the delta chain.
+    func testAppQueryReadsADeltaStoredArtifact() async throws {
+        let dir = NSTemporaryDirectory() + "stone-test-delta-\(UUID().uuidString)/"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let path = dir + "r.fossil"
+        let engine = FossilEngine.shared
+        let made = await engine.run(["init", path])
+        XCTAssertTrue(made.succeeded, made.output)
+        let login = try FossilQuery.read(path, "SELECT login FROM user WHERE cap LIKE '%s%' LIMIT 1").get().first?.first ?? ""
+        try "first version of the page\nline two\nline three\n".write(toFile: dir + "a", atomically: true, encoding: .utf8)
+        try "first version of the page\nline two\nline three\nline four\n".write(toFile: dir + "b", atomically: true, encoding: .utf8)
+        for (verb, file) in [("create", "a"), ("commit", "b")] {
+            let r = await engine.run(["wiki", verb, "P", dir + file, "-R", path, "--user", login])
+            XCTAssertTrue(r.succeeded, r.output)
+        }
+        XCTAssertEqual(try FossilQuery.read(path, "SELECT count(*) > 0 FROM delta").get(), [["1"]], "no delta-stored artifact to read")
+
+        let old = try FossilQuery.read(path, "SELECT CAST(content(b.uuid) AS TEXT) FROM delta d JOIN blob b ON b.rid=d.rid LIMIT 1").get()
+        let text = old.first?.first ?? ""
+        XCTAssertTrue(text.contains("L P") && text.contains("line three") && !text.contains("line four"), text)
+    }
+}
