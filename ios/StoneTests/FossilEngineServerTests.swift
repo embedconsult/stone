@@ -111,4 +111,27 @@ final class PluginHostBindTests: XCTestCase {
         XCTAssertEqual(try PluginHost.bind("SELECT a$b FROM t WHERE c = ?", ["1"]).get(),
                        "SELECT a$b FROM t WHERE c = 1")
     }
+
+    // SQLite's tokenizer rules, scanned as Unicode scalars (wasm-runtime
+    // review, run 6b3bb44abc).
+    func testNonASCIIAfterColonIsANameAsInSQLite() {
+        for sql in ["SELECT :\u{24B6}", "SELECT @\u{E9}t\u{E9}"] {
+            if case .success(let text) = PluginHost.bind(sql, ["1"]) {
+                XCTFail("\(sql) bound as \(text)")
+            }
+        }
+    }
+
+    func testOnlyASCIIDigitsMakeANumberedParameter() {
+        XCTAssertEqual(try PluginHost.bind("SELECT ?\u{4E00}", ["3"]).get(), "SELECT 3\u{4E00}")
+    }
+
+    func testGreekVariaDoesNotOpenAQuote() {
+        XCTAssertEqual(try PluginHost.bind("SELECT \u{1FEF} WHERE a = ?", ["x"]).get(),
+                       "SELECT \u{1FEF} WHERE a = 'x'")
+    }
+
+    func testCommentEndsAtTheNewlineOfCRLF() {
+        XCTAssertEqual(try PluginHost.bind("-- note\r\nSELECT ?", ["3"]).get(), "-- note\r\nSELECT 3")
+    }
 }
