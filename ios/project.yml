@@ -126,3 +126,21 @@ targets:
         CODE_SIGN_STYLE: Automatic
         GENERATE_INFOPLIST_FILE: YES
         TEST_TARGET_NAME: Stone
+
+# The shared scheme Xcode Cloud builds (Stone.xcodeproj/xcshareddata/
+# xcschemes/Stone.xcscheme, hand-written like the pbxproj targets above):
+# its Test action runs StoneTests, so a workflow's Test action runs the
+# Swift specs. Before it, Xcode Cloud used a scheme of its own making and
+# only archived, so no spec ever ran (a wrong content() spec reached trunk
+# ced4c8f47f, Dec 14).
+schemes:
+  Stone:
+    build:
+      targets:
+        Stone: all
+    test:
+      config: Debug
+      targets:
+        - StoneTests
+    archive:
+      config: Release
