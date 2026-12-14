@@ -77,62 +77,38 @@ final class FossilEngineServerTests: XCTestCase {
     }
 }
 
-/// console_host.query's bind(): bare "?" binds in order; numbered and
-/// named parameters are refused, not spliced ("?1" + "3" was "31").
-/// Kept in this file because a new test file needs project entries.
-final class PluginHostBindTests: XCTestCase {
-    func testBareQuestionMarksBindInOrder() {
-        XCTAssertEqual(try PluginHost.bind("SELECT * FROM t WHERE a = ? AND b = ? LIMIT ?", ["x", "it's", "3"]).get(),
-                       "SELECT * FROM t WHERE a = 'x' AND b = 'it''s' LIMIT 3")
+/// console_host.query's arguments are bound by SQLite itself (FossilQuery
+/// .read args:): every parameter form means what SQLite says ("?1" bound to
+/// "3" was once spliced as "31"), and a count mismatch names both counts.
+final class AppQueryBindTests: XCTestCase {
+    private var path = ""
+
+    override func setUp() {
+        path = NSTemporaryDirectory() + "stone-test-bind-\(UUID().uuidString).fossil"
+        let made = FossilEngine.shared.runNow(["init", path])
+        XCTAssertTrue(made.succeeded, made.output)
     }
 
-    func testNumberedParameterIsRefused() {
-        guard case .failure(let refusal) = PluginHost.bind("SELECT * FROM post LIMIT CAST(?1 AS INTEGER)", ["3"]) else {
-            return XCTFail("?1 was spliced, not refused")
+    override func tearDown() { try? FileManager.default.removeItem(atPath: path) }
+
+    func testBareQuestionMarksBindInOrder() throws {
+        XCTAssertEqual(try FossilQuery.read(path, "SELECT ?, typeof(?), ?", args: ["it's", "3", "x"]).get(), [["it's", "integer", "x"]])
+    }
+
+    func testNumberedParameterWorks() throws {
+        let sql = "SELECT v FROM (SELECT 1 AS v UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) LIMIT CAST(?1 AS INTEGER)"
+        XCTAssertEqual(try FossilQuery.read(path, sql, args: ["3"]).get(), [["1"], ["2"], ["3"]])
+    }
+
+    func testNamedParameterWorks() throws {
+        XCTAssertEqual(try FossilQuery.read(path, "SELECT :n || '!'", args: ["hi"]).get(), [["hi!"]])
+    }
+
+    func testCountMismatchNamesBothCounts() {
+        guard case .failure(let error) = FossilQuery.read(path, "SELECT ?, ?", args: ["1"]) else {
+            return XCTFail("a missing argument was bound as NULL")
         }
-        XCTAssertTrue(refusal.message.contains("?1"), refusal.message)
-    }
-
-    func testNamedParametersAreRefused() {
-        for sql in ["SELECT :n", "SELECT @n", "SELECT $n", "SELECT * FROM t WHERE a=:name"] {
-            if case .success(let text) = PluginHost.bind(sql, ["1"]) {
-                XCTFail("\(sql) bound as \(text)")
-            }
-        }
-    }
-
-    func testMarksInsideQuotesAndCommentsAreLeftAlone() {
-        let sql = "SELECT '?1 :n', \"@n\", [$n], `?` FROM t -- ?2 :x\nWHERE json_extract(v, '$.a') = ? /* :y ?3 */"
-        XCTAssertEqual(try PluginHost.bind(sql, ["z"]).get(),
-                       "SELECT '?1 :n', \"@n\", [$n], `?` FROM t -- ?2 :x\nWHERE json_extract(v, '$.a') = 'z' /* :y ?3 */")
-    }
-
-    func testDollarInsideANameIsNotAParameter() {
-        XCTAssertEqual(try PluginHost.bind("SELECT a$b FROM t WHERE c = ?", ["1"]).get(),
-                       "SELECT a$b FROM t WHERE c = 1")
-    }
-
-    // SQLite's tokenizer rules, scanned as Unicode scalars (wasm-runtime
-    // review, run 6b3bb44abc).
-    func testNonASCIIAfterColonIsANameAsInSQLite() {
-        for sql in ["SELECT :\u{24B6}", "SELECT @\u{E9}t\u{E9}"] {
-            if case .success(let text) = PluginHost.bind(sql, ["1"]) {
-                XCTFail("\(sql) bound as \(text)")
-            }
-        }
-    }
-
-    func testOnlyASCIIDigitsMakeANumberedParameter() {
-        XCTAssertEqual(try PluginHost.bind("SELECT ?\u{4E00}", ["3"]).get(), "SELECT 3\u{4E00}")
-    }
-
-    func testGreekVariaDoesNotOpenAQuote() {
-        XCTAssertEqual(try PluginHost.bind("SELECT \u{1FEF} WHERE a = ?", ["x"]).get(),
-                       "SELECT \u{1FEF} WHERE a = 'x'")
-    }
-
-    func testCommentEndsAtTheNewlineOfCRLF() {
-        XCTAssertEqual(try PluginHost.bind("-- note\r\nSELECT ?", ["3"]).get(), "-- note\r\nSELECT 3")
+        XCTAssertEqual(error.message, "Error: the query has 2 parameters but was given 1 argument")
     }
 }
 
@@ -152,7 +128,7 @@ final class AppQueryContentTests: XCTestCase {
 
         // swk-ai's own form: hex() text, decoded by the app.
         let hex = try FossilQuery.read(path, "SELECT hex(content(uuid)) FROM blob WHERE rid=\(checkIn)").get()
-        XCTAssertTrue(hex.first?.first?.hasPrefix("4420") == true, "\(hex)")   // "D "
+        XCTAssertTrue(hex.first?.first?.hasPrefix("4320") == true, "\(hex)")   // "C ", a manifest's first card
     }
 
     func testUnknownNameGivesNull() throws {
