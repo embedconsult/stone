@@ -130,7 +130,7 @@ int main(int argc, char **argv) {
         char *why = (char *)0x1;
         out = (char *)0x1;
         rc = stone_fossil_query_why(bad_path,
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='ticket'", &out, &why);
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='ticket'", NULL, 0, &out, &why);
         expect_eq_int("bad path, why: rc is nonzero", rc != 0, 1);
         expect_eq_int("bad path, why: out_text NULL", out == NULL, 1);
         expect_eq_int("bad path, why: says Error:", why != NULL && strncmp(why, "Error: ", 7) == 0, 1);
@@ -143,33 +143,33 @@ int main(int argc, char **argv) {
      * stone_fossil_query_why gives SQLite's message, and nothing on success. */
     {
         char *out = (char *)0x1, *why = (char *)0x1;
-        int rc = stone_fossil_query_why(repo_path, "SELECT * FROM no_such_table", &out, &why);
+        int rc = stone_fossil_query_why(repo_path, "SELECT * FROM no_such_table", NULL, 0, &out, &why);
         expect_eq_int("why, bad query: rc is nonzero", rc != 0, 1);
         expect_eq_int("why, bad query: out_text NULL", out == NULL, 1);
         expect_eq_str("why, bad query: the reason", why, "Error: the query: no such table: no_such_table");
         free(why);
 
         out = (char *)0x1; why = (char *)0x1;
-        rc = stone_fossil_query_why(repo_path, "  ", &out, &why);
+        rc = stone_fossil_query_why(repo_path, "  ", NULL, 0, &out, &why);
         expect_eq_int("why, no statement: rc is nonzero", rc != 0, 1);
         expect_eq_str("why, no statement: the reason", why, "Error: no statement in the query");
         free(why);
 
         out = NULL; why = (char *)0x1;
-        rc = stone_fossil_query_why(repo_path, "SELECT 'a', NULL WHERE 0", &out, &why);
+        rc = stone_fossil_query_why(repo_path, "SELECT 'a', NULL WHERE 0", NULL, 0, &out, &why);
         expect_eq_int("why, no rows: rc", rc, 0);
         expect_eq_str("why, no rows: rows", out, "");
         expect_eq_int("why, no rows: no reason", why == NULL, 1);
         free(out);
 
         out = NULL; why = (char *)0x1;
-        rc = stone_fossil_query_why(repo_path, "SELECT x'00ff10', x'', x'61', x'6162', 'x'", &out, &why);
+        rc = stone_fossil_query_why(repo_path, "SELECT x'00ff10', x'', x'61', x'6162', 'x'", NULL, 0, &out, &why);
         expect_eq_int("why, blobs: rc", rc, 0);
         expect_eq_str("why, blobs come back as base64", out, "AP8Q\x1F" "\x1F" "YQ==\x1F" "YWI=\x1F" "x\x1E");
         free(out);
 
         out = NULL; why = (char *)0x1;
-        rc = stone_fossil_query_why(repo_path, "SELECT 'a', NULL, 'c'", &out, &why);
+        rc = stone_fossil_query_why(repo_path, "SELECT 'a', NULL, 'c'", NULL, 0, &out, &why);
         expect_eq_int("why, a row: rc", rc, 0);
         expect_eq_str("why, a row: fields", out, "a\x1F" "\x1F" "c\x1E");
         expect_eq_int("why, a row: no reason", why == NULL, 1);
@@ -185,15 +185,15 @@ int main(int argc, char **argv) {
         char sql[4300];
         snprintf(sql, sizeof(sql), "VACUUM INTO '%s'", target);
         char *out = NULL, *why = NULL;
-        int rc = stone_fossil_query_why(repo_path, sql, &out, &why);
+        int rc = stone_fossil_query_why(repo_path, sql, NULL, 0, &out, &why);
         expect_eq_int("app query, VACUUM INTO: refused", rc != 0, 1);
         expect_eq_int("app query, VACUUM INTO: no file written", access(target, F_OK) != 0, 1);
         printf("      (%s)\n", why ? why : "(null)");
         free(why); why = NULL;
-        rc = stone_fossil_query_why(repo_path, "ATTACH 'x.db' AS x", &out, &why);
+        rc = stone_fossil_query_why(repo_path, "ATTACH 'x.db' AS x", NULL, 0, &out, &why);
         expect_eq_int("app query, ATTACH: refused", rc != 0, 1);
         free(why); why = NULL;
-        rc = stone_fossil_query_why(repo_path, "INSERT INTO config VALUES('x','y',0)", &out, &why);
+        rc = stone_fossil_query_why(repo_path, "INSERT INTO config VALUES('x','y',0)", NULL, 0, &out, &why);
         expect_eq_int("app query, INSERT: refused", rc != 0, 1);
         free(why); why = NULL;
         rc = stone_fossil_query_shell(repo_path, sql, "list", &out);
@@ -204,6 +204,69 @@ int main(int argc, char **argv) {
         rc = stone_fossil_query_shell(repo_path, "SELECT 1; SELECT 2", "list", &out);
         expect_eq_int("app fossil sql, reads still answer", rc, 0);
         free(out);
+    }
+
+    /* 6c. An app's arguments are bound by SQLite itself, so every parameter
+     * form means what SQLite says ("?1" bound to "3" used to be spliced as
+     * "31": social-badge's LIMIT fetched 31 posts instead of 3). A whole
+     * number binds as an integer, anything else as text; a count that
+     * differs from the query's parameters fails, naming both counts. */
+    {
+        struct { const char *label, *sql; const char *args[3]; int nargs; const char *want; } cases[] = {
+            {"bind: bare ? in order", "SELECT ?, ?", {"3", "x"}, 2, "3\x1Fx\x1E"},
+            {"bind: 3 arguments for 4 parameters refused", "SELECT typeof(?), typeof(?), typeof(?), typeof(?)",
+             {"-7", "1e3", "99999999999999999999"}, 3, NULL},
+            {"bind: ?1 twice", "SELECT ?1 + ?1", {"3"}, 1, "6\x1E"},
+            {"bind: social-badge's LIMIT CAST(?1 AS INTEGER)",
+             "SELECT v FROM (SELECT 1 AS v UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) LIMIT CAST(?1 AS INTEGER)",
+             {"3"}, 1, "1\x1E" "2\x1E" "3\x1E"},
+            {"bind: :name", "SELECT :n || '!'", {"hi"}, 1, "hi!\x1E"},
+            {"bind: @name and $name", "SELECT @a || $b", {"x", "y"}, 2, "xy\x1E"},
+            {"bind: ? inside quotes is text", "SELECT '?1', ?", {"z"}, 1, "?1\x1Fz\x1E"},
+            {"bind: text keeps quotes", "SELECT ?", {"it's"}, 1, "it's\x1E"},
+        };
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            char *out = NULL, *why = NULL;
+            int rc = stone_fossil_query_why(repo_path, cases[i].sql, cases[i].args, cases[i].nargs, &out, &why);
+            if (cases[i].want == NULL) {
+                /* A count mismatch: it must fail. */
+                expect_eq_int(cases[i].label, rc != 0, 1);
+            } else {
+                expect_eq_int(cases[i].label, rc, 0);
+                expect_eq_str(cases[i].label, out, cases[i].want);
+            }
+            free(out); free(why);
+        }
+
+        const char *types[] = {"-7", "+7", "1e3", "99999999999999999999", ""};
+        char *out = NULL, *why = NULL;
+        int rc = stone_fossil_query_why(repo_path, "SELECT typeof(?), typeof(?), typeof(?), typeof(?), typeof(?)",
+                                        types, 5, &out, &why);
+        expect_eq_int("bind types: rc", rc, 0);
+        expect_eq_str("bind types: -7 +7 integer; 1e3, too big, empty text", out,
+                      "integer\x1Finteger\x1Ftext\x1Ftext\x1Ftext\x1E");
+        free(out); free(why); out = NULL; why = NULL;
+
+        const char *one[] = {"1"};
+        rc = stone_fossil_query_why(repo_path, "SELECT ?, ?", one, 1, &out, &why);
+        expect_eq_int("bind: too few arguments refused", rc != 0, 1);
+        expect_eq_str("bind: too few names both counts", why, "Error: the query has 2 parameters but was given 1 argument");
+        free(why); why = NULL;
+        rc = stone_fossil_query_why(repo_path, "SELECT 1", one, 1, &out, &why);
+        expect_eq_str("bind: too many names both counts", why, "Error: the query has 0 parameters but was given 1 argument");
+        free(why); why = NULL;
+        rc = stone_fossil_query_why(repo_path, "SELECT ?", NULL, 0, &out, &why);
+        expect_eq_str("bind: none given names both counts", why, "Error: the query has 1 parameter but was given 0 arguments");
+        free(why); why = NULL;
+
+        /* Fossil's content() on an app query, as on its fossil sql. */
+        rc = stone_fossil_query_why(repo_path,
+            "SELECT substr(CAST(content(uuid) AS TEXT), 1, 2) FROM blob WHERE rid=(SELECT objid FROM event WHERE type='ci' LIMIT 1)",
+            NULL, 0, &out, &why);
+        expect_eq_int("content() on an app query: rc", rc, 0);
+        expect_eq_str("content() on an app query: a check-in (its C card first)", out, "C \x1E");
+        if (why) printf("      (%s)\n", why);
+        free(out); free(why);
     }
 
     /* 7. stone_fossil_sha3_file, which the host cache checks downloads with

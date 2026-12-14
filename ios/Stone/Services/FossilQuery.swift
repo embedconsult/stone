@@ -29,13 +29,19 @@ enum FossilQuery {
     /// As `rows`, but a failure is an error, not "nothing here": `.failure`
     /// holds the bridge's "Error: ..." line (SQLite's message). For an app's
     /// query import, which answers it as {"error": ...} (swk-ai
-    /// tools/wasm/stone-query-error.md at f1e7a7aa84).
-    static func read(_ fossilPath: String, _ sql: String) -> Result<[[String]], QueryError> {
+    /// tools/wasm/stone-query-error.md at f1e7a7aa84). `args` are bound by
+    /// SQLite to the query's parameters, one each.
+    static func read(_ fossilPath: String, _ sql: String, args: [String] = []) -> Result<[[String]], QueryError> {
         var outPtr: UnsafeMutablePointer<CChar>?
         var whyPtr: UnsafeMutablePointer<CChar>?
+        let held = args.map { strdup($0) }
+        defer { held.forEach { free($0) } }
+        let pointers: [UnsafePointer<CChar>?] = held.map { $0.map { UnsafePointer($0) } }
         let rc = fossilPath.withCString { pathC in
             sql.withCString { sqlC in
-                stone_fossil_query_why(pathC, sqlC, &outPtr, &whyPtr)
+                pointers.withUnsafeBufferPointer { argv in
+                    stone_fossil_query_why(pathC, sqlC, argv.baseAddress, Int32(args.count), &outPtr, &whyPtr)
+                }
             }
         }
         defer {

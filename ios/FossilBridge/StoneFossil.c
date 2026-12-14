@@ -887,31 +887,76 @@ static int query_buf_append_base64(char **b, size_t *l, size_t *c, const unsigne
     return 0;
 }
 static void shell_content(sqlite3_context *ctx, int argc, sqlite3_value **argv);
-static int query_read(const char *repo_path, const char *sql, char **out_text, char **why, int app) {
+
+/* Every read-only open of a repository: no write lock of its own, and a
+ * bounded wait for one the embedded Fossil engine or an in-flight sync is
+ * holding. For an app (app=1) also this file alone (no ATTACH) and Fossil's
+ * content(), so an app's SQL means the same on every path here and on the
+ * server (swk-ai's hex(content(uuid)) answered 503 when one path lacked it,
+ * wasm-runtime W.25b, Dec 13). NULL when the file can't be opened. */
+static sqlite3 *read_open(const char *repo_path, int app) {
     sqlite3 *db = NULL;
-    /* Read-only + no-mutex, same reasoning as the caller this replaces: this
-     * takes no write lock of its own, and waits a bounded time for one the
-     * embedded Fossil engine or an in-flight sync is holding. */
-    int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX;
-    if (sqlite3_open_v2(repo_path, &db, flags, NULL) != SQLITE_OK || db == NULL) {
-        query_why(why, "unable to open the repository", db);
+    if (sqlite3_open_v2(repo_path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL) != SQLITE_OK
+        || db == NULL) {
         if (db) sqlite3_close(db);
-        return -1;
+        return NULL;
     }
     sqlite3_busy_timeout(db, STONE_QUERY_BUSY_MS);
-    /* An app's SQL reaches only this file (no ATTACH). */
-    if (app) sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, 0);
-    /* ...and has Fossil's content(), as an app's `fossil sql` does and the
-     * server's query does, so the same SQL works on the phone: swk-ai's
-     * thread and image views read hex(content(uuid)) and answered 503
-     * ("no such function: content", wasm-runtime W.25b, Dec 13). It only
-     * reads, on this read-only connection. */
-    if (app) sqlite3_create_function(db, "content", 1, SQLITE_UTF8, NULL, shell_content, NULL, NULL);
+    if (app) {
+        sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, 0);
+        sqlite3_create_function(db, "content", 1, SQLITE_UTF8, NULL, shell_content, NULL, NULL);
+    }
+    return db;
+}
+
+/* The arguments bound by SQLite itself, so "?", "?1", ":name" mean what
+ * SQLite says: a whole number as an integer, anything else as text (the
+ * values Stone's earlier text splicing gave). As many arguments as the
+ * query has parameters, or it fails naming both counts: SQLite would bind
+ * NULL for a missing one without a word. */
+static int query_bind(sqlite3_stmt *stmt, const char *const *args, int nargs, char **why) {
+    int want = sqlite3_bind_parameter_count(stmt);
+    if (want != nargs) {
+        char what[96];
+        snprintf(what, sizeof what, "the query has %d parameter%s but was given %d argument%s",
+                 want, want == 1 ? "" : "s", nargs, nargs == 1 ? "" : "s");
+        query_why(why, what, NULL);
+        return -1;
+    }
+    for (int i = 0; i < nargs; i++) {
+        const char *a = args[i] ? args[i] : "";
+        const char *digits = (*a == '-' || *a == '+') ? a + 1 : a;
+        char *end = NULL;
+        errno = 0;
+        long long v = strtoll(a, &end, 10);
+        int whole = *digits >= '0' && *digits <= '9' && end != NULL && *end == '\0' && errno == 0;
+        int rc = whole ? sqlite3_bind_int64(stmt, i + 1, v)
+                       : sqlite3_bind_text(stmt, i + 1, a, -1, SQLITE_TRANSIENT);
+        if (rc != SQLITE_OK) {
+            query_why(why, "binding an argument", sqlite3_db_handle(stmt));
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int query_read(const char *repo_path, const char *sql, const char *const *args, int nargs,
+                      char **out_text, char **why, int app) {
+    sqlite3 *db = read_open(repo_path, app);
+    if (db == NULL) {
+        query_why(why, "unable to open the repository", NULL);
+        return -1;
+    }
 
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK || stmt == NULL) {
         if (stmt == NULL && sqlite3_errcode(db) == SQLITE_OK) query_why(why, "no statement in the query", NULL);
         else query_why(why, "the query", db);
+        sqlite3_close(db);
+        return -1;
+    }
+    if (query_bind(stmt, args, nargs, why) != 0) {
+        sqlite3_finalize(stmt);
         sqlite3_close(db);
         return -1;
     }
@@ -990,17 +1035,18 @@ int stone_fossil_query(const char *repo_path, const char *sql, char **out_text) 
      * failing (SQLITE_BUSY "in PRAGMA table_info(ticketchng)", "SQL: COMMIT"
      * on the phone, 2026-11-02). They come back to the caller as -1 instead. */
     stoneLogMuted = 1;
-    int rc = query_read(repo_path, sql, out_text, NULL, 0);
+    int rc = query_read(repo_path, sql, NULL, 0, out_text, NULL, 0);
     stoneLogMuted = 0;
     return rc;
 }
 
-int stone_fossil_query_why(const char *repo_path, const char *sql, char **out_text, char **why_text) {
+int stone_fossil_query_why(const char *repo_path, const char *sql, const char *const *args, int nargs,
+                           char **out_text, char **why_text) {
     if (why_text != NULL) *why_text = NULL;
-    if (repo_path == NULL || sql == NULL || out_text == NULL) return -1;
+    if (repo_path == NULL || sql == NULL || out_text == NULL || (nargs > 0 && args == NULL)) return -1;
     *out_text = NULL;
     stoneLogMuted = 1;
-    int rc = query_read(repo_path, sql, out_text, why_text, 1);
+    int rc = query_read(repo_path, sql, args, nargs, out_text, why_text, 1);
     stoneLogMuted = 0;
     return rc;
 }
@@ -1152,18 +1198,12 @@ int stone_fossil_query_shell(const char *repo_path, const char *sql, const char 
         return -1;
     }
     stoneLogMuted = 1;
-    sqlite3 *db = NULL;
-    if (sqlite3_open_v2(repo_path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL) != SQLITE_OK
-        || db == NULL) {
-        if (db) sqlite3_close(db);
+    sqlite3 *db = read_open(repo_path, 1);
+    if (db == NULL) {
         stoneLogMuted = 0;
         *out_text = strdup("Error: unable to open the repository");
         return -1;
     }
-    sqlite3_busy_timeout(db, STONE_QUERY_BUSY_MS);
-    /* Only this repository: no ATTACH of other files on the phone. */
-    sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, 0);
-    sqlite3_create_function(db, "content", 1, SQLITE_UTF8, NULL, shell_content, NULL, NULL);
     size_t cap = 4096, len = 0;
     char *buf = (char *)malloc(cap);
     int failed = buf == NULL;
@@ -1330,13 +1370,8 @@ static int card_has(char *const list[], int n, const char *key) {
 static char *card_repo_rows(const char *repo_path, const char *kind, const char *tag,
                             const char *value, const char *login, sqlite3_int64 seconds,
                             const char *now, char *const fields[], int nfields, char **as_of) {
-    sqlite3 *db = NULL;
-    if (sqlite3_open_v2(repo_path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL) != SQLITE_OK) {
-        if (db) sqlite3_close(db);
-        return NULL;
-    }
-    /* Wait out a sync's COMMIT, as query_read does. */
-    sqlite3_busy_timeout(db, STONE_QUERY_BUSY_MS);
+    sqlite3 *db = read_open(repo_path, 0);
+    if (db == NULL) return NULL;
     char *out = NULL;
     card_map source = {0};
     char *columns[CARD_MAX_KEYS];

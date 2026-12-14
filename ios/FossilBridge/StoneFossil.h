@@ -133,9 +133,14 @@ int stone_fossil_query(const char *repo_path, const char *sql, char **out_text);
  * "Error: the query: no such table: x", for the caller to free(); on
  * success it is NULL. An app's query import answers with it
  * ({"error": ...}), so a failed query isn't read as no rows (swk-ai
- * tools/wasm/stone-query-error.md at f1e7a7aa84).
+ * tools/wasm/stone-query-error.md at f1e7a7aa84). args (nargs of them)
+ * are bound by SQLite to the query's parameters (?, ?NNN, :name, @name,
+ * $name): a whole number as an integer, anything else as text. A count
+ * that differs from the query's parameters fails, naming both counts.
+ * Fossil's content() is available, as in stone_fossil_query_shell.
  */
-int stone_fossil_query_why(const char *repo_path, const char *sql, char **out_text, char **why_text);
+int stone_fossil_query_why(const char *repo_path, const char *sql, const char *const *args, int nargs,
+                           char **out_text, char **why_text);
 
 /*
  * An app's `fossil sql`, answered without running Fossil's shell (forum
