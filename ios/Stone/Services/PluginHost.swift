@@ -569,33 +569,74 @@ enum PluginHost {
         // A failed query answers {"error": msg}, never {"rows": []}, so an
         // app can tell "nothing there" from "couldn't read" (swk-ai
         // tools/wasm/stone-query-error.md at f1e7a7aa84).
-        switch FossilQuery.read(place.path, bind(sql, args)) {
+        let bound: String
+        switch bind(sql, args) {
+        case .success(let text): bound = text
+        case .failure(let refusal): return ["error": refusal.message]
+        }
+        switch FossilQuery.read(place.path, bound) {
         case .success(let rows): return ["rows": rows]
         case .failure(let failure): return ["error": failure.message]
         }
     }
 
-    /// The SQL with each "?" outside quotes replaced by the next argument:
-    /// a whole number as it is, anything else as a quoted string.
-    static func bind(_ sql: String, _ args: [String]) -> String {
+    /// Why bind() would not bind a query.
+    struct BindRefusal: Error, Equatable {
+        let message: String
+    }
+
+    /// The SQL with each "?" outside quotes and comments replaced by the
+    /// next argument: a whole number as it is, anything else as a quoted
+    /// string. Numbered ("?1") and named (":n", "@n", "$n") parameters are
+    /// refused, not spliced: "?1" bound to "3" used to become "31", and
+    /// social-badge's LIMIT fetched 31 posts in 12.7 s instead of 3
+    /// (wasm-runtime finding, Dec 14).
+    static func bind(_ sql: String, _ args: [String]) -> Result<String, BindRefusal> {
+        let chars = Array(sql)
         var out = ""
         var next = args.makeIterator()
-        var quote: Character?
-        for char in sql {
-            if let open = quote {
-                out.append(char)
-                if char == open { quote = nil }
-            } else if char == "'" || char == "\"" {
-                quote = char
-                out.append(char)
-            } else if char == "?", let arg = next.next() {
-                let whole = !arg.isEmpty && arg.allSatisfy(\.isASCII) && Int(arg) != nil
-                out += whole ? arg : FossilQuery.quote(arg)
-            } else {
-                out.append(char)
-            }
+        var i = 0
+        func isWord(_ c: Character) -> Bool { c.isLetter || c.isNumber || c == "_" || c == "$" }
+        func refuse(_ at: Int) -> Result<String, BindRefusal> {
+            var end = at + 1
+            while end < chars.count, isWord(chars[end]) { end += 1 }
+            let name = String(chars[at..<end])
+            return .failure(BindRefusal(message: "Stone binds only a bare \"?\" (one per argument, in order), not \(name): write \"?\" in its place."))
         }
-        return out
+        while i < chars.count {
+            let c = chars[i]
+            let after: Character? = i + 1 < chars.count ? chars[i + 1] : nil
+            // Quoted text, quoted names and comments pass through whole.
+            var close: [Character]?
+            if c == "'" || c == "\"" || c == "`" { close = [c] }
+            else if c == "[" { close = ["]"] }
+            else if c == "-", after == "-" { close = ["\n"] }
+            else if c == "/", after == "*" { close = ["*", "/"] }
+            if let close {
+                var j = i + (c == "/" ? 2 : 1)
+                while j < chars.count, !chars[j...].starts(with: close) { j += 1 }
+                j = min(chars.count, j + close.count)
+                out += String(chars[i..<j])
+                i = j
+                continue
+            }
+            if c == "?" {
+                if let after, after.isNumber { return refuse(i) }
+                if let arg = next.next() {
+                    let whole = !arg.isEmpty && arg.allSatisfy(\.isASCII) && Int(arg) != nil
+                    out += whole ? arg : FossilQuery.quote(arg)
+                } else {
+                    out.append(c)
+                }
+            } else if c == ":" || c == "@" || c == "$", let after, isWord(after),
+                      i == 0 || !isWord(chars[i - 1]) {
+                return refuse(i)
+            } else {
+                out.append(c)
+            }
+            i += 1
+        }
+        return .success(out)
     }
 
     static let fetchLimit = 5 * 1024 * 1024
