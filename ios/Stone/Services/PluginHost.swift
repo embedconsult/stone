@@ -592,51 +592,63 @@ enum PluginHost {
     /// social-badge's LIMIT fetched 31 posts in 12.7 s instead of 3
     /// (wasm-runtime finding, Dec 14).
     static func bind(_ sql: String, _ args: [String]) -> Result<String, BindRefusal> {
-        let chars = Array(sql)
-        var out = ""
+        // Scanned as Unicode scalars with SQLite's own tokenizer rules, not
+        // as Swift Characters: "\r\n" is one Character (so "--" never
+        // closed), U+1FEF compares equal to a backtick, and isLetter and
+        // isNumber take circled letters and CJK numerals (wasm-runtime's
+        // review, run 6b3bb44abc).
+        let s = Array(sql.unicodeScalars)
+        var out = String.UnicodeScalarView()
         var next = args.makeIterator()
         var i = 0
-        func isWord(_ c: Character) -> Bool { c.isLetter || c.isNumber || c == "_" || c == "$" }
+        func isDigit(_ c: Unicode.Scalar) -> Bool { ("0"..."9").contains(c) }
+        // SQLite's IdChar: an ASCII letter or digit, "_", "$", or any non-ASCII.
+        func isName(_ c: Unicode.Scalar) -> Bool {
+            c.value >= 0x80 || c == "_" || c == "$" || ("a"..."z").contains(c) || ("A"..."Z").contains(c) || isDigit(c)
+        }
         func refuse(_ at: Int) -> Result<String, BindRefusal> {
             var end = at + 1
-            while end < chars.count, isWord(chars[end]) { end += 1 }
-            let name = String(chars[at..<end])
-            return .failure(BindRefusal(message: "Stone binds only a bare \"?\" (one per argument, in order), not \(name): write \"?\" in its place."))
+            while end < s.count, isName(s[end]) { end += 1 }
+            var name = String.UnicodeScalarView()
+            name.append(contentsOf: s[at..<end])
+            return .failure(BindRefusal(message: "Stone binds only a bare \"?\" (one per argument, in order), not \(String(name)): write \"?\" in its place."))
         }
-        while i < chars.count {
-            let c = chars[i]
-            let after: Character? = i + 1 < chars.count ? chars[i + 1] : nil
+        while i < s.count {
+            let c = s[i]
+            let after: Unicode.Scalar? = i + 1 < s.count ? s[i + 1] : nil
             // Quoted text, quoted names and comments pass through whole.
-            var close: [Character]?
+            var close: [Unicode.Scalar]?
             if c == "'" || c == "\"" || c == "`" { close = [c] }
             else if c == "[" { close = ["]"] }
             else if c == "-", after == "-" { close = ["\n"] }
             else if c == "/", after == "*" { close = ["*", "/"] }
             if let close {
                 var j = i + (c == "/" ? 2 : 1)
-                while j < chars.count, !chars[j...].starts(with: close) { j += 1 }
-                j = min(chars.count, j + close.count)
-                out += String(chars[i..<j])
+                while j < s.count, !s[j...].starts(with: close) { j += 1 }
+                j = min(s.count, j + close.count)
+                out.append(contentsOf: s[i..<j])
                 i = j
                 continue
             }
             if c == "?" {
-                if let after, after.isNumber { return refuse(i) }
+                if let after, isDigit(after) { return refuse(i) }
                 if let arg = next.next() {
                     let whole = !arg.isEmpty && arg.allSatisfy(\.isASCII) && Int(arg) != nil
-                    out += whole ? arg : FossilQuery.quote(arg)
+                    out.append(contentsOf: (whole ? arg : FossilQuery.quote(arg)).unicodeScalars)
                 } else {
                     out.append(c)
                 }
-            } else if c == ":" || c == "@" || c == "$", let after, isWord(after),
-                      i == 0 || !isWord(chars[i - 1]) {
+            } else if c == ":" || c == "@", let after, isName(after) {
+                return refuse(i)
+            } else if c == "$", let after, isName(after), i == 0 || !isName(s[i - 1]) {
+                // "$" inside a name (a$b) is part of it, as in SQLite.
                 return refuse(i)
             } else {
                 out.append(c)
             }
             i += 1
         }
-        return .success(out)
+        return .success(String(out))
     }
 
     static let fetchLimit = 5 * 1024 * 1024
