@@ -374,7 +374,9 @@ enum PluginHost {
         if rule.repository, let problem = ensureUser(place) {
             return ["status": 1, "output": "", "error": problem]
         }
+        if rule.writes { WriteGap.wait() }
         let result = FossilEngine.shared.runNow(rule.repository ? args + ["-U", place.login, "-R", place.path] : args)
+        if rule.writes { WriteGap.wrote() }
         // A file the app shared goes out now, as an app's post does
         // (HostV1.wrote), when its repository syncs unversioned files.
         if result.succeeded, args.prefix(2) == ["uv", "add"], UVSyncState.shared.get(place.path).on {
@@ -397,6 +399,37 @@ enum PluginHost {
     /// no argument an app gives may start with "-" unless it is a listed
     /// option or "-" itself: Fossil reads its global options anywhere,
     /// before any command sees the value an option was meant to take.
+    /// Consecutive app writes start at least `seconds` apart, for every app.
+    /// Each Fossil write commits, and SQLite's busy handler retries on a
+    /// backoff, so commits back to back keep a reader's retries landing in
+    /// the next one until its 2 s timeout ends it (the Console's cards, an
+    /// app's query, Stone's own reads). stone-media's manifest import writes
+    /// a ticket per file, 2,925 of them in one POST. Measured on Linux,
+    /// readers alongside back-to-back commits: up to 5 ms apart, reads fail
+    /// at 2 s; 10 ms, none fail but waits reach 1.5 s; 50 ms, none fail and
+    /// the longest wait is 38 ms (scripts/linux-query-lock-driver.c GAP_MS).
+    /// Reads are never delayed.
+    enum WriteGap {
+        static let seconds = 0.05
+        private static let lock = NSLock()
+        private static var last = Date.distantPast
+
+        /// Sleeps out what's left of the gap since the last app write ended.
+        /// On PluginHost.queue, never the main thread.
+        static func wait() {
+            lock.lock()
+            let left = seconds - Date().timeIntervalSince(last)
+            lock.unlock()
+            if left > 0 { Thread.sleep(forTimeInterval: left) }
+        }
+
+        static func wrote() {
+            lock.lock()
+            last = Date()
+            lock.unlock()
+        }
+    }
+
     struct Allowed {
         var flags: Set<String> = []
         var valued: Set<String> = []
