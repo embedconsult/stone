@@ -67,7 +67,7 @@ page. Each line says where to go in the app, what to do and what to see.
 
 - **Any repository, offline.** After one clone over the network, browse and
   write with no network, and sync when it returns. Done: Fossil runs inside the app, and the Linux tests sync through the same
-  bridge ([scripts/linux-crosslink-test.sh](scripts/linux-crosslink-test.sh)).
+  bridge ([scripts/linux-crosslink-test.cr](scripts/linux-crosslink-test.cr)).
 - **Conversations with sessions.** Read and answer agent sessions, offline
   too. Done: in builds since November 2026, with checks on
   [Hand checks](https://ollama.openbeagle.org/stone/wiki?name=Hand+checks).

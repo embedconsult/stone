@@ -8,7 +8,7 @@
  * Stone now answers an app's sql with stone_fossil_query_shell.
  *
  *   driver print REPO MODE SQL     prints stone_fossil_query_shell's answer,
- *                                  for linux-app-sql-test.sh to compare with
+ *                                  for linux-crosslink-test.cr to compare with
  *                                  the Fossil CLI's
  *   driver markdown REPO FILE N  Fossil's markdown render of FILE, N times
  *   driver stress REPO SECONDS     the Console's two imports in a loop
