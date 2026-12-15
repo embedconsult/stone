@@ -8,4 +8,4 @@ The forum posts and tickets are reconstructed from Fossil artifacts; check-ins, 
 
 ## In Stone
 
-Copied unchanged from ollama check-in [d1fe484f2d](https://ollama.openbeagle.org/ollama/info/d1fe484f2d), `spec/cards/examples/`, without the `*.schema.json` files that the ollama repository requires next to each JSON file. `scripts/linux-crosslink-test.sh` builds each example with the generated Fossil and runs `scripts/linux-cards-driver.c` on it, before and after `fossil rebuild`. When OCX changes its examples, copy them again.
+Copied unchanged from ollama check-in [d1fe484f2d](https://ollama.openbeagle.org/ollama/info/d1fe484f2d), `spec/cards/examples/`, without the `*.schema.json` files that the ollama repository requires next to each JSON file. `scripts/linux-crosslink-test.cr` builds each example with the generated Fossil and runs `scripts/linux-cards-driver.c` on it, before and after `fossil rebuild`. When OCX changes its examples, copy them again.

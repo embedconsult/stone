@@ -30,7 +30,7 @@
 #include <zlib.h>
 
 /* Fossil's own bundled SQLite (extsrc/sqlite3.c, compiled into this same
- * archive -- see build-fossil-xcframework.sh/linux-crosslink-test.sh). Used
+ * archive -- see build-fossil-xcframework.sh/linux-crosslink-test.cr). Used
  * only by stone_fossil_query() below, which is the ONE place other than
  * Fossil's own command dispatch that touches a .fossil file's SQLite
  * directly -- deliberately the same library instance. */
@@ -1060,7 +1060,7 @@ int stone_fossil_query_why(const char *repo_path, const char *sql, const char *c
  * the 11th panics with "too many db_protect() calls" and aborts the whole
  * app, and each run calls sqlite3_shutdown(), which crashes any other
  * thread reading at that moment (stone, forum b8f7b45dab: opening the
- * Console closed Stone; scripts/linux-app-sql-test.sh). So PluginHost
+ * Console closed Stone; scripts/linux-crosslink-test.cr). So PluginHost
  * answers an app's sql import here instead: on a read-only connection of
  * its own, as stone_fossil_query, formatted as the shell formats
  * `.mode list`, `.mode json` and `.mode quote` (Fossil's default).
