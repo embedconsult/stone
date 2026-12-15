@@ -11,6 +11,10 @@ __attribute__((import_module("ocx_host_v1"), import_name("cache")))
 int cache(const char *request, u32 size);
 __attribute__((import_module("ocx_host_v1"), import_name("reply")))
 int reply(char *buffer, u32 size);
+/* console_host `sync`: reaches the host under its own name too (one native
+ * function serves every call, by its attachment). */
+__attribute__((import_module("console_host"), import_name("sync")))
+int sync_repo(const char *request, u32 size);
 /* stone-media copies its cache reply this way: both replies share one buffer. */
 __attribute__((import_module("console_host"), import_name("reply")))
 int console_reply(char *buffer, u32 size);
@@ -28,6 +32,7 @@ void _start(void) {
     int got2 = n > 0 ? console_reply(again, n < (int)sizeof again ? (u32)n : sizeof again) : 0;
     ciovec out[4] = { { head, sizeof head - 1 }, { answer, got > 0 ? (u32)got : 0 },
                       { gap, 1 }, { again, got2 > 0 ? (u32)got2 : 0 } };
+    sync_repo("{}", 2);
     u32 written;
     fd_write(1, out, 4, &written);
 }

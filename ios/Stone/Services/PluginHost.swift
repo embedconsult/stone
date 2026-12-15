@@ -18,6 +18,10 @@ import UniformTypeIdentifiers
 /// - `projects` {}: reply {"names", "projects"}, the repositories on this
 ///   phone; each project entry has "name", "project_code", "web_url" and
 ///   "login".
+/// - `sync` {"repository"?}: syncs that repository now, or once more right
+///   after a running sync, as after an app's own write. Reply {"state":
+///   "started"} at once; the app looks for what it wanted (a check-in, a
+///   post) with `query`.
 /// - `fetch` {"url"}: reply {"status", "type", "body"} (5 MB at most), or
 ///   {"error"}.
 /// - `media` {"action": play|pause|status, "url", "title"}: Stone's player
@@ -259,6 +263,7 @@ enum PluginHost {
             }
         case "query": reply = query(fields, host)
         case "projects": reply = projects(host)
+        case "sync": reply = sync(fields, host)
         case "ocx_host_v1.fossil":
             reply = HostV1.fossil(fields, host)
             if let failure = reply["error"] as? [String: Any] {
@@ -295,6 +300,22 @@ enum PluginHost {
         }
         return ["names": all.map(\.name), "projects": entries]
     }
+    /// `sync`: an app starts its repository's sync, or another's it sees in
+    /// `projects` (Console Dev, Dec 13: the Lab's ci= can name a check-in
+    /// the phone's clone doesn't have yet). It goes the way an app's post
+    /// does (HostV1.wrote, RepoStore.syncAfterAppPost), so calls during a
+    /// sync make one more sync, not one each. It answers at once: runs share
+    /// one queue, and waiting out a sync there would hold every app's pages.
+    /// A sync sends only what's already on the phone, so any request may ask.
+    static func sync(_ fields: [String: Any], _ host: Context) -> [String: Any] {
+        guard let place = host.place(fields["repository"] as? String) else {
+            return ["error": "This phone doesn't carry that repository."]
+        }
+        let path = place.path
+        DispatchQueue.main.async { NotificationCenter.default.post(name: HostV1.wrote, object: path) }
+        return ["state": "started"]
+    }
+
     static func fossil(_ fields: [String: Any], _ host: Context) -> [String: Any] {
         guard let place = host.place(fields["repository"] as? String) else {
             return ["status": 1, "output": "", "error": "This phone doesn't carry that repository."]
