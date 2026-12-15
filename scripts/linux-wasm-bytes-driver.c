@@ -9,13 +9,15 @@
 #include <string.h>
 
 static int failures = 0;
-static char seen_name[64], seen_request[512];
+static char seen_names[256], seen_request[512];
 
 /* Stands in for PluginHost: records the call and answers as HostCache.read
  * would for "abc" (base64 YWJj). */
 static char *answer(void *context, const char *name, const char *request) {
-    snprintf(seen_name, sizeof seen_name, "%s", name);
-    snprintf(seen_request, sizeof seen_request, "%s", request);
+    strncat(seen_names, name, sizeof seen_names - strlen(seen_names) - 2);
+    strcat(seen_names, ";");
+    if (strcmp(name, "ocx_host_v1.cache") == 0)
+        snprintf(seen_request, sizeof seen_request, "%s", request);
     const char *text = "{\"data\":\"YWJj\",\"length\":3}";
     char *copy = malloc(strlen(text) + 1);
     if (copy) strcpy(copy, text);
@@ -80,7 +82,8 @@ int main(int argc, char **argv) {
         code = stone_wasm_run_hosted(cmodule, (unsigned int)csize, env, 2, "", 0, answer, NULL, &out, &err);
         check("cache: exit 0", code == 0);
         if (code != 0) printf("   stderr: %s\n", err ? err : "(null)");
-        check("cache: reaches the host as ocx_host_v1.cache", strcmp(seen_name, "ocx_host_v1.cache") == 0);
+        check("cache: reaches the host as ocx_host_v1.cache, then console_host sync as sync",
+              strcmp(seen_names, "ocx_host_v1.cache;sync;") == 0);
         check("cache: the request whole", strstr(seen_request, "\"operation\":\"read\"") != NULL
               && strstr(seen_request, "\"length\":3}") != NULL);
         check("cache: the reply reaches the page", out && strstr(out, "{\"data\":\"YWJj\",\"length\":3}") != NULL);

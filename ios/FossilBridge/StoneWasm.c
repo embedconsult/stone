@@ -38,12 +38,12 @@ static int32_t stone_wasm_call(const char *name, const uint8_t *request, uint32_
 }
 
 /* Each import's signature is "(*~)i": WAMR checks that (pointer, size) lies
- * in the module's memory and passes a native pointer. */
-static int32_t stone_wasm_fossil(wasm_exec_env_t env, uint8_t *p, uint32_t n) { return stone_wasm_call("fossil", p, n); }
-static int32_t stone_wasm_query(wasm_exec_env_t env, uint8_t *p, uint32_t n) { return stone_wasm_call("query", p, n); }
-static int32_t stone_wasm_projects(wasm_exec_env_t env, uint8_t *p, uint32_t n) { return stone_wasm_call("projects", p, n); }
-static int32_t stone_wasm_fetch(wasm_exec_env_t env, uint8_t *p, uint32_t n) { return stone_wasm_call("fetch", p, n); }
-static int32_t stone_wasm_media(wasm_exec_env_t env, uint8_t *p, uint32_t n) { return stone_wasm_call("media", p, n); }
+ * in the module's memory and passes a native pointer. One function serves
+ * every call: its NativeSymbol attachment is the name the host callback
+ * gets, so a new host call is one table line. */
+static int32_t stone_wasm_named(wasm_exec_env_t env, uint8_t *p, uint32_t n) {
+    return stone_wasm_call((const char *)wasm_runtime_get_function_attachment(env), p, n);
+}
 
 static int32_t stone_wasm_copy_reply(wasm_exec_env_t env, uint8_t *buffer, uint32_t size) {
     uint32_t n = size < stone_wasm_reply_size ? size : stone_wasm_reply_size;
@@ -61,7 +61,7 @@ static int32_t stone_wasm_copy_reply(wasm_exec_env_t env, uint8_t *buffer, uint3
  * run 92e392368a, Dec 11). */
 static char *stone_wasm_copy(const char *text);
 
-static int32_t stone_wasm_v1_call(const char *name, uint8_t *p, uint32_t n) {
+static int32_t stone_wasm_v1_named(wasm_exec_env_t env, uint8_t *p, uint32_t n) {
     /* An exact-length request: a NUL in it is invalid, not a cut. */
     if (memchr(p, 0, n) != NULL) {
         free(stone_wasm_reply);
@@ -69,30 +69,26 @@ static int32_t stone_wasm_v1_call(const char *name, uint8_t *p, uint32_t n) {
         stone_wasm_reply_size = stone_wasm_reply ? (uint32_t)strlen(stone_wasm_reply) : 0;
         return stone_wasm_reply ? (int32_t)stone_wasm_reply_size : -1;
     }
-    return stone_wasm_call(name, p, n);
+    return stone_wasm_call((const char *)wasm_runtime_get_function_attachment(env), p, n);
 }
 
-static int32_t stone_wasm_v1_fossil(wasm_exec_env_t env, uint8_t *p, uint32_t n) { return stone_wasm_v1_call("ocx_host_v1.fossil", p, n); }
-/* The host cache: get, status, read, drop of files named by their SHA3. */
-static int32_t stone_wasm_v1_cache(wasm_exec_env_t env, uint8_t *p, uint32_t n) { return stone_wasm_v1_call("ocx_host_v1.cache", p, n); }
-/* fetch (binary-safe: the body as base64) and media, as the draft defines them. */
-static int32_t stone_wasm_v1_fetch(wasm_exec_env_t env, uint8_t *p, uint32_t n) { return stone_wasm_v1_call("ocx_host_v1.fetch", p, n); }
-static int32_t stone_wasm_v1_media(wasm_exec_env_t env, uint8_t *p, uint32_t n) { return stone_wasm_v1_call("ocx_host_v1.media", p, n); }
-
+/* cache: get, status, read and drop of files named by their SHA3; fetch is
+ * binary-safe (the body as base64); fetch and media as the draft defines them. */
 static NativeSymbol stone_wasm_v1_imports[] = {
-    { "fossil", (void *)stone_wasm_v1_fossil, "(*~)i", NULL },
-    { "cache", (void *)stone_wasm_v1_cache, "(*~)i", NULL },
-    { "fetch", (void *)stone_wasm_v1_fetch, "(*~)i", NULL },
-    { "media", (void *)stone_wasm_v1_media, "(*~)i", NULL },
+    { "fossil", (void *)stone_wasm_v1_named, "(*~)i", (void *)"ocx_host_v1.fossil" },
+    { "cache", (void *)stone_wasm_v1_named, "(*~)i", (void *)"ocx_host_v1.cache" },
+    { "fetch", (void *)stone_wasm_v1_named, "(*~)i", (void *)"ocx_host_v1.fetch" },
+    { "media", (void *)stone_wasm_v1_named, "(*~)i", (void *)"ocx_host_v1.media" },
     { "reply", (void *)stone_wasm_copy_reply, "(*~)i", NULL },
 };
 
 static NativeSymbol stone_wasm_imports[] = {
-    { "fossil", (void *)stone_wasm_fossil, "(*~)i", NULL },
-    { "query", (void *)stone_wasm_query, "(*~)i", NULL },
-    { "projects", (void *)stone_wasm_projects, "(*~)i", NULL },
-    { "fetch", (void *)stone_wasm_fetch, "(*~)i", NULL },
-    { "media", (void *)stone_wasm_media, "(*~)i", NULL },
+    { "fossil", (void *)stone_wasm_named, "(*~)i", (void *)"fossil" },
+    { "query", (void *)stone_wasm_named, "(*~)i", (void *)"query" },
+    { "projects", (void *)stone_wasm_named, "(*~)i", (void *)"projects" },
+    { "sync", (void *)stone_wasm_named, "(*~)i", (void *)"sync" },
+    { "fetch", (void *)stone_wasm_named, "(*~)i", (void *)"fetch" },
+    { "media", (void *)stone_wasm_named, "(*~)i", (void *)"media" },
     { "reply", (void *)stone_wasm_copy_reply, "(*~)i", NULL },
 };
 

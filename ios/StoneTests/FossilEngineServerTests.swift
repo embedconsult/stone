@@ -163,3 +163,18 @@ final class AppQueryContentTests: XCTestCase {
         XCTAssertTrue(text.contains("L P") && text.contains("line three") && !text.contains("line four"), text)
     }
 }
+
+/// console_host.sync starts a sync only of a repository the app may see.
+final class AppSyncCallTests: XCTestCase {
+    func testUnknownRepositoryIsRefused() {
+        let context = PluginHost.Context(home: nil, others: [])
+        XCTAssertEqual(PluginHost.sync(["repository": "elsewhere"], context)["error"] as? String,
+                       "This phone doesn't carry that repository.")
+        XCTAssertNotNil(PluginHost.sync([:], context)["error"], "with no home repository, nothing to sync")
+    }
+
+    func testKnownRepositoryStarts() {
+        let home = PluginHost.Place(name: "r", path: NSTemporaryDirectory() + "absent.fossil", login: "u", code: "c")
+        XCTAssertEqual(PluginHost.sync([:], PluginHost.Context(home: home, others: []))["state"] as? String, "started")
+    }
+}
