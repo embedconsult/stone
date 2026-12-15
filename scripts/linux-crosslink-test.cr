@@ -229,11 +229,18 @@ run!(stress, [server_repo, "5"])
 puts "PASS: concurrent queries and Fossil runs, no crash."
 
 # Queries while Fossil writes: a read landing in a COMMIT failed at once, and
-# its error went into the writing command's output, where it read as a failed sync.
-puts "Concurrency: stone_fossil_query and stone_fossil_card on 4 threads alongside Fossil writing for 5 s..."
-FileUtils.cp(server_repo, "#{WORK}/query-lock.fossil")
-run!(lock, ["#{WORK}/query-lock.fossil", "5"])
-puts "PASS: reads wait out a write, and no read's error reaches the writer's output."
+# its error went into the writing command's output, where it read as a failed
+# sync. With 50 ms between writes, as between a sync's round trips, every read
+# must succeed. Back to back, writes can starve a reader past the 2 s busy
+# timeout on a loaded host (Dec 14: 3 to 6 of ~45 reads at load 8 to 9, none
+# with the gap): such a read may fail, but only after waiting it out. The
+# driver prints each failure with its wait, its error and the load.
+{"50" => "50 ms apart, as a sync's round trips", "0" => "back to back"}.each do |gap, how|
+  puts "Concurrency: stone_fossil_query and stone_fossil_card on 4 threads alongside Fossil writing #{how} for 5 s..."
+  FileUtils.cp(server_repo, "#{WORK}/query-lock.fossil")
+  run!(lock, ["#{WORK}/query-lock.fossil", "5", gap])
+end
+puts "PASS: reads wait out writes, and no read's error reaches the writer's output."
 
 section "Stalled sync (forum bf03cfb54e): a sync with no data from its server ends and says why..."
 Dir.mkdir_p("#{WORK}/run-stuck")
