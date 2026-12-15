@@ -36,7 +36,6 @@ struct SettingsView: View {
     /// maintainer turns it *off*; permission is asked for separately, once,
     /// the first time this is (or becomes) true.
     @AppStorage(NotificationManager.notificationsEnabledKey) private var notificationsEnabled = true
-    @AppStorage(RepoStore.standbyHostKey) private var standbyHost = ""
 
     var body: some View {
         NavigationStack {
@@ -77,16 +76,6 @@ struct SettingsView: View {
                     Text("Conversations")
                 } footer: {
                     Text("A post older than this stops counting as new, read or not. Takes effect at the next sync.")
-                }
-                Section {
-                    TextField("https://host", text: $standbyHost)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                } header: {
-                    Text("Standby Server")
-                } footer: {
-                    Text("A read-only copy of your server, with the same repositories at the same paths. When a repository's server can't be reached, Stone pulls it from this one without signing in, and its sync result says so. Posts and check-ins made on this phone wait for the main server. A refused login never moves to the standby. Empty: off.")
                 }
                 Section {
                     Toggle("Maintainer Request Alerts", isOn: $notificationsEnabled)
