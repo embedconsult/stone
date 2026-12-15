@@ -347,12 +347,23 @@ end
 # A shunned artifact that's still in blob: one shunned after the last rebuild.
 run!(FOSSIL, ["sql", "-R", frepo, "INSERT INTO shun(uuid, mtime) VALUES('#{edit}', 0);"], quiet: true)
 hidden = "('#{pending}', '#{edit}')"
+# The hidden posts' rids, read by Stone's own (unfiltered) reader, so the
+# checks below don't take them from a view that already leaves them out.
+hidden_rids = output(app_sql, ["own", frepo, "SELECT group_concat(rid) FROM blob WHERE uuid IN #{hidden};"]).strip
+unless hidden_rids.split(',').size == 2
+  puts "DIFFERS: the test repository must hold both hidden posts, has rids #{hidden_rids.inspect}"
+  failed = true
+end
 {"SELECT count(*) FROM forumpost;"                                                     => "1",
  "SELECT count(*) FROM event WHERE type='f';"                                         => "1",
  "SELECT count(*) FROM blob WHERE uuid IN #{hidden};"                                 => "0",
  "SELECT count(*) FROM blob WHERE uuid='#{shown}';"                                   => "1",
  "SELECT content('#{pending}') IS NULL, content('#{edit}') IS NULL, content('#{shown}') IS NULL;" => "1|1|0",
- "SELECT count(*) FROM forumpost WHERE fpid IN (SELECT rid FROM blob WHERE uuid IN #{hidden});" => "0"}.each do |sql, want|
+ "SELECT count(*) FROM forumpost WHERE fpid IN (#{hidden_rids});"                     => "0",
+ "SELECT count(*) FROM event WHERE objid IN (#{hidden_rids});"                        => "0",
+ "SELECT count(*) FROM blob WHERE rid IN (#{hidden_rids});"                           => "0",
+ "WITH current AS (SELECT fpid FROM forumpost) SELECT count(*) FROM current;"         => "1",
+ "SELECT count(*) FROM pragma_table_info('blob');"                                    => "5"}.each do |sql, want|
   got = output(app_sql, ["query", frepo, sql]).strip
   unless got == want
     puts "DIFFERS: an app's query #{sql} gave #{got.inspect}, not #{want.inspect}"
@@ -365,18 +376,28 @@ hidden = "('#{pending}', '#{edit}')"
   end
 end
 # Any value read past a view is refused; a bare count(*) isn't (it reads
-# no value, and SQLite can't tell it from a view's own).
+# no value, and SQLite can't tell it from a view's own). A refusal must be
+# the authorizer's (or the read-only check's), not some other error.
+def refused?(text : String) : Bool
+  text.lines.any? { |l| l.starts_with?("Error: ") && (l.includes?("prohibited") || l.includes?("not authorized") || l.includes?("may only read")) }
+end
 ["SELECT uuid FROM main.blob;", "SELECT rid FROM private;", "SELECT uuid FROM shun;",
  "SELECT fpid FROM main.forumpost;", "SELECT rowid FROM main.mlink;", "DROP VIEW temp.blob;",
- "CREATE TEMP VIEW x AS SELECT 1;"].each do |sql|
+ "CREATE TEMP VIEW x AS SELECT 1;",
+ # Codex's review of 403ea324f2: a CTE named like Stone's view, and raw pages.
+ "WITH blob AS (SELECT * FROM main.blob) SELECT uuid FROM blob;",
+ "WITH forumpost AS (SELECT * FROM main.forumpost) SELECT fpid FROM forumpost;",
+ "SELECT data FROM sqlite_dbpage WHERE pgno=2;", "SELECT name FROM dbstat;",
+ "SELECT sql FROM temp.sqlite_schema;", "SELECT name FROM pragma_table_list;", "PRAGMA table_list;",
+ "PRAGMA trusted_schema=1;", "EXPLAIN SELECT uuid FROM blob;", "EXPLAIN QUERY PLAN SELECT uuid FROM blob;"].each do |sql|
   got = output(app_sql, ["query", frepo, sql])
-  unless got.starts_with?("Error: ")
-    puts "DIFFERS: an app's query #{sql} must be refused, gave #{got.strip.inspect}"
+  unless refused?(got)
+    puts "DIFFERS: an app's query #{sql} must be refused, gave #{got.strip.lines.first?.inspect}"
     failed = true
   end
   shell = output(app_sql, ["print", frepo, "list", "#{sql} SELECT count(*) FROM blob;"])
-  unless shell.lines.any?(&.starts_with?("Error: "))
-    puts "DIFFERS: an app's fossil sql #{sql} must be refused, gave #{shell.strip.inspect}"
+  unless refused?(shell)
+    puts "DIFFERS: an app's fossil sql #{sql} must be refused, gave #{shell.strip.lines.first?.inspect}"
     failed = true
   end
 end
@@ -405,16 +426,19 @@ secret_rows = "('last-sync-pw', 'parent-project-pw', 'sync-pw:https://example.co
   end
 end
 ["SELECT pw FROM user;", "SELECT cookie FROM user;", "SELECT cexpire FROM user;", "SELECT * FROM user;",
- "SELECT login FROM user WHERE pw <> '';", "SELECT value FROM main.config;"].each do |sql|
+ "SELECT login FROM user WHERE pw <> '';", "SELECT value FROM main.config;",
+ "WITH config AS (SELECT * FROM main.config) SELECT name, value FROM config;",
+ "WITH user AS (SELECT * FROM main.user) SELECT pw FROM user;"].each do |sql|
   got = output(app_sql, ["query", frepo, sql])
   shell = output(app_sql, ["print", frepo, "list", sql])
-  unless got.starts_with?("Error: ") && shell.lines.any?(&.starts_with?("Error: "))
+  unless refused?(got) && refused?(shell)
     puts "DIFFERS: an app's #{sql} must be refused, gave #{got.strip.inspect} / #{shell.strip.inspect}"
     failed = true
   end
 end
-unless output(app_sql, ["own", frepo, "SELECT value FROM config WHERE name='last-sync-pw';"]).strip == "pw1"
-  puts "DIFFERS: Stone's own read must still see last-sync-pw"
+own_secrets = output(app_sql, ["own", frepo, "SELECT (SELECT count(*) FROM config WHERE name IN #{secret_rows}) || ',' || (SELECT pw FROM user LIMIT 1);"]).strip
+unless own_secrets == "5,hash-of-secret"
+  puts "DIFFERS: Stone's own read must still see all 5 secret rows and the hash, saw #{own_secrets.inspect}"
   failed = true
 end
 puts "PASS: apps don't see secrets; login names, capabilities and other config rows stay readable." if failed == secrets_before && !failed

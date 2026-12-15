@@ -910,6 +910,24 @@ static const char *const app_views[][2] = {
 };
 #define APP_VIEW_COUNT (sizeof app_views / sizeof app_views[0])
 
+/* The views' names an app can't know. An authorizer only learns a read's
+ * innermost view by name, and a CTE an app writes can take any name (Codex's
+ * review of 403ea324f2: WITH blob AS (SELECT * FROM main.blob) read every
+ * blob). So each view "blob" reads a view "blob_TOKEN", where TOKEN is random
+ * for each connection, and only those inner views may read main's tables.
+ * The temp schema, which names them, isn't readable by an app. */
+typedef struct { char token[33]; } AppHide;
+
+static int app_inner_view(const AppHide *hide, const char *view) {
+    if (view == NULL) return 0;
+    for (size_t i = 0; i < APP_VIEW_COUNT; i++) {
+        size_t n = strlen(app_views[i][0]);
+        if (strncmp(view, app_views[i][0], n) == 0 && view[n] == '_' && strcmp(view + n + 1, hide->token) == 0)
+            return 1;
+    }
+    return 0;
+}
+
 static int app_view_name(const char *name) {
     for (size_t i = 0; i < APP_VIEW_COUNT; i++)
         if (strcmp(name, app_views[i][0]) == 0) return 1;
@@ -923,29 +941,44 @@ static int app_secret_column(const char *table, const char *column) {
            (strcmp(column, "pw") == 0 || strcmp(column, "cookie") == 0 || strcmp(column, "cexpire") == 0);
 }
 
+/* The PRAGMAs an app may run, with any argument: reading a table's or an
+ * index's shape. Others change the connection (trusted_schema) or list the
+ * temp schema (table_list). */
+static int app_pragma(const char *name) {
+    static const char *const ok[] = {"table_info", "table_xinfo", "index_list", "index_info", "index_xinfo",
+                                     "foreign_key_list"};
+    for (size_t i = 0; i < sizeof ok / sizeof ok[0]; i++)
+        if (name != NULL && sqlite3_stricmp(name, ok[i]) == 0) return 1;
+    return 0;
+}
+
 /* After setup an app's SQL may read, and nothing else: a real table that a
- * view shadows only through that view (main.blob is refused), private, shun
- * and the secret columns never, and no temp object made or dropped, so a view
- * can't be taken away. A refusal fails the query with SQLite's "not
- * authorized" or "access to ... is prohibited", never fewer rows. */
-static int app_authorize(void *unused, int action, const char *a, const char *b,
+ * view shadows only through Stone's inner view, private, shun, the secret
+ * columns, the temp schema and the raw-page tables (sqlite_dbpage, dbstat)
+ * never, and no temp object made or dropped, so a view can't be taken away.
+ * A refusal fails the query with SQLite's "not authorized" or "access to ...
+ * is prohibited", never fewer rows. */
+static int app_authorize(void *data, int action, const char *a, const char *b,
                          const char *db, const char *view) {
-    (void)unused;
+    const AppHide *hide = (const AppHide *)data;
     switch (action) {
     case SQLITE_READ:
-        if (db == NULL || strcmp(db, "main") != 0 || a == NULL) return SQLITE_OK;
+        if (a == NULL) return SQLITE_OK;
+        if (strcmp(a, "sqlite_dbpage") == 0 || strcmp(a, "dbstat") == 0) return SQLITE_DENY;
+        if (db != NULL && strcmp(db, "temp") == 0 && strncmp(a, "sqlite_", 7) == 0) return SQLITE_DENY;
+        if (db == NULL || strcmp(db, "main") != 0) return SQLITE_OK;
         if (b != NULL && app_secret_column(a, b)) return SQLITE_DENY;
         if (strcmp(a, "private") != 0 && strcmp(a, "shun") != 0 && !app_view_name(a)) return SQLITE_OK;
         /* A table named but no column read (count(*), EXISTS): SQLite asks
          * with column "" and no view, even inside a view, so this must pass.
          * It gives a row count, never a value. */
         if (b != NULL && b[0] == '\0') return SQLITE_OK;
-        /* Only from Stone's views, which an app can neither make nor drop. */
-        return view != NULL && app_view_name(view) ? SQLITE_OK : SQLITE_DENY;
+        return app_inner_view(hide, view) ? SQLITE_OK : SQLITE_DENY;
+    case SQLITE_PRAGMA:
+        return app_pragma(a) ? SQLITE_OK : SQLITE_DENY;
     case SQLITE_SELECT:
     case SQLITE_FUNCTION:
     case SQLITE_RECURSIVE:
-    case SQLITE_PRAGMA:
     case SQLITE_TRANSACTION:
     case SQLITE_SAVEPOINT:
         return SQLITE_OK;
@@ -954,25 +987,33 @@ static int app_authorize(void *unused, int action, const char *a, const char *b,
     }
 }
 
-/* Makes the views, then sets the authorizer; -1 if a view can't be made, so
- * an app never reads a repository unfiltered. A table this repository
+/* Makes the views, then sets the authorizer; -1 if any step fails, so an
+ * app never reads a repository unfiltered. Only a table this repository
  * doesn't have (forumpost before its first post) gets no view; a read of it
- * then fails, as without the view. */
-static int app_hide(sqlite3 *db) {
+ * then fails, as without the view. hide must outlive the connection. */
+static int app_hide(sqlite3 *db, AppHide *hide) {
+    unsigned char r[16];
+    sqlite3_randomness(sizeof r, r);
+    for (size_t i = 0; i < sizeof r; i++) snprintf(hide->token + 2 * i, 3, "%02x", r[i]);
     for (size_t i = 0; i < APP_VIEW_COUNT; i++) {
-        char *sql = sqlite3_mprintf("CREATE TEMP VIEW IF NOT EXISTS \"%w\" AS SELECT * FROM main.\"%w\" WHERE %s",
-                                    app_views[i][0], app_views[i][0], app_views[i][1]);
+        const char *t = app_views[i][0];
         sqlite3_stmt *exists = NULL;
-        int have = sqlite3_prepare_v2(db, "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?1",
-                                      -1, &exists, NULL) == SQLITE_OK &&
-                   sqlite3_bind_text(exists, 1, app_views[i][0], -1, SQLITE_STATIC) == SQLITE_OK &&
-                   sqlite3_step(exists) == SQLITE_ROW;
+        int rc = sqlite3_prepare_v2(db, "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?1",
+                                    -1, &exists, NULL);
+        if (rc == SQLITE_OK) rc = sqlite3_bind_text(exists, 1, t, -1, SQLITE_STATIC);
+        if (rc == SQLITE_OK) rc = sqlite3_step(exists);
         sqlite3_finalize(exists);
-        int rc = sql == NULL ? SQLITE_NOMEM : have ? sqlite3_exec(db, sql, NULL, NULL, NULL) : SQLITE_OK;
+        if (rc == SQLITE_DONE) continue;
+        if (rc != SQLITE_ROW) return -1;
+        char *sql = sqlite3_mprintf(
+            "CREATE TEMP VIEW \"%w_%s\" AS SELECT * FROM main.\"%w\" WHERE %s; "
+            "CREATE TEMP VIEW \"%w\" AS SELECT * FROM temp.\"%w_%s\";",
+            t, hide->token, t, app_views[i][1], t, t, hide->token);
+        rc = sql == NULL ? SQLITE_NOMEM : sqlite3_exec(db, sql, NULL, NULL, NULL);
         sqlite3_free(sql);
         if (rc != SQLITE_OK) return -1;
     }
-    return sqlite3_set_authorizer(db, app_authorize, NULL) == SQLITE_OK ? 0 : -1;
+    return sqlite3_set_authorizer(db, app_authorize, hide) == SQLITE_OK ? 0 : -1;
 }
 
 /* Every read-only open of a repository: no write lock of its own, and a
@@ -992,7 +1033,14 @@ static sqlite3 *read_open(const char *repo_path, int app) {
     if (app) {
         sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, 0);
         sqlite3_create_function(db, "content", 1, SQLITE_UTF8, NULL, shell_content, NULL, NULL);
-        if (app_hide(db) != 0) {
+        /* The token lives as long as the connection: SQLite frees it on close. */
+        AppHide *hide = (AppHide *)sqlite3_malloc(sizeof *hide);
+        /* On failure SQLite has already called the destructor on hide. */
+        if (hide == NULL || sqlite3_set_clientdata(db, "stone-app-hide", hide, sqlite3_free) != SQLITE_OK) {
+            sqlite3_close(db);
+            return NULL;
+        }
+        if (app_hide(db, hide) != 0) {
             sqlite3_close(db);
             return NULL;
         }
@@ -1054,7 +1102,8 @@ static int query_read(const char *repo_path, const char *sql, const char *const 
 
     /* ...and only reads: a read-only connection still runs VACUUM INTO,
      * which writes a new file anywhere Stone may write (host-cache review). */
-    if (app && !sqlite3_stmt_readonly(stmt)) {
+    /* EXPLAIN is refused too: its plan could name Stone's inner views. */
+    if (app && (!sqlite3_stmt_readonly(stmt) || sqlite3_stmt_isexplain(stmt))) {
         query_why(why, "an app's query may only read", NULL);
         sqlite3_finalize(stmt);
         sqlite3_close(db);
@@ -1310,7 +1359,8 @@ int stone_fossil_query_shell(const char *repo_path, const char *sql, const char 
         }
         next = tail;
         if (stmt == NULL) continue;   /* only whitespace or a comment was left */
-        if (!sqlite3_stmt_readonly(stmt)) {   /* VACUUM INTO writes files (host-cache review) */
+        /* VACUUM INTO writes files (host-cache review); EXPLAIN could name Stone's inner views. */
+        if (!sqlite3_stmt_readonly(stmt) || sqlite3_stmt_isexplain(stmt)) {
             error = sqlite3_mprintf("Error: an app's sql may only read");
             sqlite3_finalize(stmt);
             break;
