@@ -410,7 +410,10 @@ puts "PASS: apps don't see private or shunned artifacts; Stone's own reads do." 
 section "Apps don't read password hashes, login cookies or secret config rows..."
 run!(FOSSIL, ["sql", "-R", frepo, "UPDATE user SET pw='hash-of-secret', cookie='cookie-secret', cexpire=1; " \
   "INSERT OR REPLACE INTO config(name, value) VALUES('last-sync-pw', 'pw1'), ('parent-project-pw', 'pw2'), " \
-  "('sync-pw:https://example.com', 'pw3'), ('captcha-secret', 's1'), ('captcha-secret-2', 's2');"], quiet: true)
+  "('sync-pw:https://example.com', 'pw3'), ('captcha-secret', 's1'), ('captcha-secret-2', 's2'); " \
+  "CREATE TABLE IF NOT EXISTS subscriber(subscriberId INTEGER PRIMARY KEY, semail TEXT, subscriberCode BLOB); " \
+  "INSERT INTO subscriber(semail, subscriberCode) VALUES('a@example.com', x'00'); " \
+  "CREATE TABLE IF NOT EXISTS ftsdocs(rowid INTEGER PRIMARY KEY, label TEXT);"], quiet: true)
 secrets_before = failed
 secret_rows = "('last-sync-pw', 'parent-project-pw', 'sync-pw:https://example.com', 'captcha-secret', 'captcha-secret-2')"
 {"SELECT count(*) > 0 FROM user WHERE login <> '' AND cap IS NOT NULL;"    => "1",
@@ -428,7 +431,10 @@ end
 ["SELECT pw FROM user;", "SELECT cookie FROM user;", "SELECT cexpire FROM user;", "SELECT * FROM user;",
  "SELECT login FROM user WHERE pw <> '';", "SELECT value FROM main.config;",
  "WITH config AS (SELECT * FROM main.config) SELECT name, value FROM config;",
- "WITH user AS (SELECT * FROM main.user) SELECT pw FROM user;"].each do |sql|
+ "WITH user AS (SELECT * FROM main.user) SELECT pw FROM user;",
+ # Fossil's bookkeeping, refused whole (The One Place, Dec 15).
+ "SELECT semail FROM subscriber;", "SELECT label FROM ftsdocs;", "SELECT rcvid FROM rcvfrom;",
+ "SELECT * FROM concealed;", "SELECT sql FROM sqlite_stmt;"].each do |sql|
   got = output(app_sql, ["query", frepo, sql])
   shell = output(app_sql, ["print", frepo, "list", sql])
   unless refused?(got) && refused?(shell)

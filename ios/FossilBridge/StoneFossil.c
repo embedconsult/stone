@@ -895,6 +895,20 @@ static void shell_content(sqlite3_context *ctx, int argc, sqlite3_value **argv);
  * listed is shadowed by a temporary view of the same name keeping only the
  * rows where its condition holds. SQLite looks a name up in temp first, so an
  * app's SQL reads the view unchanged. */
+/* Known gaps, left on purpose (The One Place, Dec 15: Jason values
+ * parsimony, and an app is one he chose to pin):
+ * - References from visible rows to hidden artifacts stay: mlink.fid and pid,
+ *   plink.pid, tagxref.srcid and value, event.ecomment, forumpost.fprev and
+ *   froot. They give a rid or a copied text, not the artifact.
+ * - ticket and chat are readable whole. A pending ticket edit (only on a
+ *   clone made with --private) can set ticket fields an app then sees.
+ * - A bare count(*) or EXISTS over a real table counts hidden rows (SQLite
+ *   doesn't always ask the authorizer when no column is read), and so can
+ *   sqlite_stat1 in an analyzed repository.
+ * - Names are matched as Fossil's schema spells them (lower case).
+ * - A view has no rowid of its own (SELECT rowid FROM mlink), and content()
+ *   of a visible artifact whose delta base was shunned after the last
+ *   rebuild is NULL. */
 #define APP_SHOWN(key) key " NOT IN (SELECT rid FROM main.private UNION " \
     "SELECT rid FROM main.blob WHERE uuid IN (SELECT uuid FROM main.shun))"
 static const char *const app_views[][2] = {
@@ -941,6 +955,21 @@ static int app_secret_column(const char *table, const char *column) {
            (strcmp(column, "pw") == 0 || strcmp(column, "cookie") == 0 || strcmp(column, "cexpire") == 0);
 }
 
+/* Fossil's own bookkeeping, which no app has a use for (The One Place, Dec
+ * 15, after Codex's review): subscribers' addresses and tokens, alerts and
+ * moderation requests, purged artifacts, the admin log, concealed contact
+ * text, receipt records, and the search index (ftsidx, its shadow tables and
+ * ftsdocs), which can keep terms of a post shunned after it was indexed.
+ * Any value read is refused; a bare count(*) isn't (see the gaps above). */
+static int app_internal_table(const char *table) {
+    static const char *const no[] = {"subscriber", "pending_alert", "modreq", "purgeitem", "purgeevent",
+                                     "admin_log", "concealed", "rcvfrom"};
+    if (strncmp(table, "fts", 3) == 0) return 1;
+    for (size_t i = 0; i < sizeof no / sizeof no[0]; i++)
+        if (strcmp(table, no[i]) == 0) return 1;
+    return 0;
+}
+
 /* The PRAGMAs an app may run, with any argument: reading a table's or an
  * index's shape. Others change the connection (trusted_schema) or list the
  * temp schema (table_list). */
@@ -964,9 +993,11 @@ static int app_authorize(void *data, int action, const char *a, const char *b,
     switch (action) {
     case SQLITE_READ:
         if (a == NULL) return SQLITE_OK;
-        if (strcmp(a, "sqlite_dbpage") == 0 || strcmp(a, "dbstat") == 0) return SQLITE_DENY;
+        if (strcmp(a, "sqlite_dbpage") == 0 || strcmp(a, "dbstat") == 0 || strcmp(a, "sqlite_stmt") == 0)
+            return SQLITE_DENY;
         if (db != NULL && strcmp(db, "temp") == 0 && strncmp(a, "sqlite_", 7) == 0) return SQLITE_DENY;
         if (db == NULL || strcmp(db, "main") != 0) return SQLITE_OK;
+        if (app_internal_table(a)) return SQLITE_DENY;
         if (b != NULL && app_secret_column(a, b)) return SQLITE_DENY;
         if (strcmp(a, "private") != 0 && strcmp(a, "shun") != 0 && !app_view_name(a)) return SQLITE_OK;
         /* A table named but no column read (count(*), EXISTS): SQLite asks
