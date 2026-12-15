@@ -178,3 +178,49 @@ final class AppSyncCallTests: XCTestCase {
         XCTAssertEqual(PluginHost.sync([:], PluginHost.Context(home: home, others: []))["state"] as? String, "started")
     }
 }
+
+/// An app's writes back to back (stone-media's manifest import: a ticket per
+/// file, thousands in one POST) must not starve reads alongside them:
+/// PluginHost.WriteGap spaces them. Any failed read fails the test.
+final class AppWriteGapTests: XCTestCase {
+    func testReadsSucceedAlongsideBackToBackAppWrites() async throws {
+        let path = NSTemporaryDirectory() + "stone-test-gap-\(UUID().uuidString).fossil"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let made = await FossilEngine.shared.run(["init", path])
+        XCTAssertTrue(made.succeeded, made.output)
+        let home = PluginHost.Place(name: "media", path: path, login: "media-test", code: "c")
+        let context = PluginHost.Context(home: home, others: [], writable: true, app: "media")
+
+        final class Tally: @unchecked Sendable {
+            let lock = NSLock()
+            var reads = 0, failures: [String] = []
+            var done = false
+        }
+        let tally = Tally()
+        let readers = (0..<4).map { _ in
+            Thread {
+                while !tally.lock.withLock({ tally.done }) {
+                    let result = FossilQuery.read(path, "PRAGMA table_info(ticketchng)")
+                    tally.lock.withLock {
+                        tally.reads += 1
+                        if case .failure(let error) = result { tally.failures.append(error.message) }
+                    }
+                }
+            }
+        }
+        readers.forEach { $0.start() }
+        let started = Date()
+        for i in 0..<60 {
+            let reply = PluginHost.fossil(["args": ["ticket", "add", "type", "Media", "status", "Open",
+                                                    "title", "file \(i)", "-q"]], context)
+            XCTAssertEqual(reply["status"] as? Int, 0, "\(reply)")
+        }
+        let took = Date().timeIntervalSince(started)
+        tally.lock.withLock { tally.done = true }
+        while readers.contains(where: { !$0.isFinished }) { try await Task.sleep(nanoseconds: 10_000_000) }
+
+        XCTAssertEqual(tally.failures, [], "reads failed alongside app writes")
+        XCTAssertGreaterThan(tally.reads, 60, "the readers barely ran")
+        XCTAssertGreaterThanOrEqual(took, 59 * PluginHost.WriteGap.seconds, "the writes weren't spaced")
+    }
+}
