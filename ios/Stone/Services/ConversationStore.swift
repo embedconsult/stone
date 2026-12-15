@@ -16,26 +16,35 @@ final class ConversationStore: ObservableObject {
     @Published private(set) var chosen: [ConversationID]
 
     var totalUnread: Int { summaries.reduce(0) { $0 + $1.unread } }
+    var titlesByID: [ConversationID: String] {
+        Dictionary(summaries.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
+    }
 
     /// New posts by someone else in one conversation, found by the last scan.
     struct NewPosts {
         let repo: Repo
         let summary: ConversationSummary
         let posts: [ConversationPost]
+        var choice: UUID? = nil
     }
 
     private let defaults: UserDefaults
-    private var choosing: Set<ConversationID> = []
     private static let lastReadKey = "conversationLastReadV1"
     private static let notifiedKey = "conversationNotifiedV1"
     private static let chosenKey = "conversationChosenV1"
+    private static let handledKey = "conversationChosenHandledV1"
 
     /// Conversation storage key -> julian day of the newest post read here.
     private var lastRead: [String: Double]
     /// Repo id -> hashes of posts already notified (or already present when
-    /// the repo was first scanned). Also holds each chosen thread's history
-    /// at selection time under its conversation storage key.
+    /// the repo was first scanned).
     private var notified: [String: [String]]
+
+    private struct ThreadHistory {
+        let choice = UUID()
+        var handled: Set<String>
+    }
+    private var threadHistory: [ConversationID: ThreadHistory] = [:]
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -43,36 +52,85 @@ final class ConversationStore: ObservableObject {
         notified = (defaults.dictionary(forKey: Self.notifiedKey) as? [String: [String]]) ?? [:]
         let saved = defaults.data(forKey: Self.chosenKey)
             .flatMap { try? JSONDecoder().decode([ConversationID].self, from: $0) } ?? []
-        chosen = saved.filter { $0.kind == .thread }
+        let handled = defaults.dictionary(forKey: Self.handledKey) as? [String: [String]] ?? [:]
+        chosen = []
+        for id in saved where id.kind == .thread && threadHistory[id] == nil {
+            // Earlier builds kept the selection baseline in the repo dictionary.
+            let legacy = notified.removeValue(forKey: id.storageKey)
+            guard let hashes = handled[id.storageKey] ?? legacy, !hashes.isEmpty else { continue }
+            threadHistory[id] = ThreadHistory(handled: Set(hashes))
+            chosen.append(id)
+        }
     }
 
     func isChosen(_ id: ConversationID) -> Bool {
-        chosen.contains(id)
+        threadHistory[id] != nil
     }
 
-    func choose(_ id: ConversationID, fossilPath: String? = nil) async {
-        guard id.kind == .thread, !isChosen(id), choosing.insert(id).inserted else { return }
-        defer { choosing.remove(id) }
-        if let fossilPath {
-            // A thread outside the conversation list has no scan history yet.
+    func choose(_ id: ConversationID, loadHistory: () async -> Set<String>?) async -> Bool {
+        guard id.kind == .thread else { return false }
+        if isChosen(id) { return true }
+        let history = await loadHistory()
+        if isChosen(id) { return true }
+        guard let history, !history.isEmpty else { return false }
+        threadHistory[id] = ThreadHistory(handled: history)
+        chosen.append(id)
+        persistChosen()
+        return true
+    }
+
+    func choose(_ id: ConversationID, in store: RepoStore) async -> Bool {
+        guard let repo = store.reposByID[id.repoID] else { return false }
+        let path = store.fileURL(for: repo).path
+        let success = await choose(id) {
             let history = await Task.detached(priority: .utility) {
                 let sql = """
                 SELECT b.uuid FROM forumpost f JOIN blob b ON b.rid = f.fpid
                 JOIN blob root ON root.rid = f.froot WHERE root.uuid = \(FossilQuery.quote(id.key))
                 """
-                return FossilQuery.rows(fossilPath, sql).compactMap(\.first)
+                return try? FossilQuery.read(path, sql).get().compactMap(\.first)
             }.value
-            if !history.isEmpty { notified[id.storageKey] = history }
+            guard let history, store.reposByID[id.repoID] != nil else { return nil }
+            return Set(history)
         }
-        chosen.append(id)
-        persistChosen()
+        if success { await refreshBadge(in: store) }
+        return success
     }
 
     func unchoose(_ id: ConversationID) {
-        guard isChosen(id) else { return }
+        guard threadHistory.removeValue(forKey: id) != nil else { return }
         chosen.removeAll { $0 == id }
-        notified.removeValue(forKey: id.storageKey)
         persistChosen()
+    }
+
+    func unchoose(_ id: ConversationID, in store: RepoStore) async {
+        unchoose(id)
+        await refreshBadge(in: store)
+    }
+
+    func removeChoices(for repoID: UUID) -> Bool {
+        let removed = chosen.filter { $0.repoID == repoID }
+        guard !removed.isEmpty else { return false }
+        for id in removed { threadHistory.removeValue(forKey: id) }
+        chosen.removeAll { $0.repoID == repoID }
+        persistChosen()
+        return true
+    }
+
+    func refreshBadge(in store: RepoStore) async {
+        await refresh(repos: store.repos, updateNotifications: false, fossilPath: { store.fileURL(for: $0).path })
+        await NotificationManager.shared.updateBadge(totalUnread)
+    }
+
+    // After reading bodies, a newer choice may already have seeded these posts.
+    func postsToNotify(_ outcome: NewPosts) -> [ConversationPost] {
+        let id = outcome.summary.id
+        guard let history = threadHistory[id] else { return outcome.choice == nil ? outcome.posts : [] }
+        if outcome.choice == history.choice { return outcome.posts }
+        let posts = outcome.posts.filter { !history.handled.contains($0.hash) }
+        threadHistory[id]?.handled.formUnion(posts.map(\.hash))
+        if !posts.isEmpty { persistHandled() }
+        return posts
     }
 
     nonisolated static func login(for repo: Repo) -> String {
@@ -88,58 +146,67 @@ final class ConversationStore: ObservableObject {
     /// everything already there as read and notified, so history never
     /// floods the phone.
     @discardableResult
-    func refresh(repos: [Repo], fossilPath: (Repo) -> String) async -> [NewPosts] {
+    func refresh(repos: [Repo], updateNotifications: Bool = true, fossilPath: (Repo) -> String) async -> [NewPosts] {
         var all: [ConversationSummary] = []
         var outcomes: [NewPosts] = []
+        let choices = self.chosen
         for repo in repos {
             let path = fossilPath(repo)
             let login = Self.login(for: repo)
-            let chosen = Set(self.chosen.filter { $0.repoID == repo.id })
+            let chosen = Set(choices.filter { $0.repoID == repo.id })
             let conversations = await Self.participating(repoID: repo.id, fossilPath: path, login: login, chosen: chosen)
             let repoKey = repo.id.uuidString
             let firstScan = notified[repoKey] == nil
             let previouslyNotified = notified[repoKey].map(Set.init)
             var nowNotified: Set<String> = []
 
-            for conversation in conversations {
+            for (conversation, participates) in conversations {
                 guard let latest = conversation.posts.last else { continue }
-                let key = conversation.id.storageKey
+                let id = conversation.id
+                let key = id.storageKey
                 if firstScan && lastRead[key] == nil {
                     lastRead[key] = latest.mtime
                 }
                 let status = conversation.id.kind == .thread
                     ? await Self.status(conversation.posts, fossilPath: path) : nil
                 let summary = ConversationSummary(
-                    id: conversation.id, title: conversation.title, latest: latest,
+                    id: id, title: conversation.title, latest: latest,
                     unread: ConversationBook.unread(conversation.posts, login: login, lastRead: lastRead[key] ?? 0,
                                                    newForDays: SettingsView.newForDaysSetting),
                     status: status)
                 all.append(summary)
+                guard updateNotifications else { continue }
 
-                var fresh = ConversationBook.newForNotification(conversation.posts, login: login,
-                                                                notified: previouslyNotified)
-                if isChosen(conversation.id) {
-                    // If selection couldn't read the clone, baseline on its first scan.
-                    let history = notified[key] ?? conversation.posts.map(\.hash)
-                    notified[key] = history
-                    let seen = Set(history)
-                    fresh.removeAll { seen.contains($0.hash) }
+                let choice = threadHistory[id]?.choice
+                let fresh: [ConversationPost]
+                if var history = threadHistory[id] {
+                    fresh = ConversationBook.handleChosen(conversation.posts, login: login, handled: &history.handled)
+                    threadHistory[id] = history
+                } else {
+                    fresh = participates
+                        ? ConversationBook.newForNotification(conversation.posts, login: login, notified: previouslyNotified)
+                        : []
                 }
                 if !fresh.isEmpty {
                     var withBodies = fresh
                     if conversation.id.kind == .thread {
                         withBodies = await ConversationReader.fillBodies(fresh, fossilPath: path)
                     }
-                    outcomes.append(NewPosts(repo: repo, summary: summary, posts: withBodies))
+                    outcomes.append(NewPosts(repo: repo, summary: summary, posts: withBodies, choice: choice))
                 }
-                for post in conversation.posts where !ConversationBook.isOwn(post, login: login) {
-                    nowNotified.insert(post.hash)
+                if participates {
+                    for post in conversation.posts where !ConversationBook.isOwn(post, login: login) {
+                        nowNotified.insert(post.hash)
+                    }
                 }
             }
-            notified[repoKey] = Array(nowNotified)
+            if updateNotifications { notified[repoKey] = Array(nowNotified) }
         }
-        summaries = all.sorted { $0.latest.mtime > $1.latest.mtime }
+        if choices == chosen {
+            summaries = all.sorted { $0.latest.mtime > $1.latest.mtime }
+        }
         persist()
+        if updateNotifications { persistHandled() }
         return outcomes
     }
 
@@ -193,12 +260,12 @@ final class ConversationStore: ObservableObject {
 
     /// Include chosen threads even when the login hasn't taken part.
     private static func participating(repoID: UUID, fossilPath: String, login: String,
-                                      chosen: Set<ConversationID>) async -> [ConversationReader.Loaded] {
+                                      chosen: Set<ConversationID>) async -> [(ConversationReader.Loaded, Bool)] {
         let (loaded, ticketsTouched) = await Task.detached(priority: .utility) {
             (ConversationReader.all(repoID: repoID, fossilPath: fossilPath),
              ConversationReader.ticketParticipants(fossilPath: fossilPath, login: login))
         }.value
-        var result: [ConversationReader.Loaded] = []
+        var result: [(ConversationReader.Loaded, Bool)] = []
         for var conversation in loaded {
             guard !conversation.posts.isEmpty else { continue }
             let last = conversation.posts.count - 1
@@ -208,9 +275,10 @@ final class ConversationStore: ObservableObject {
                 conversation.posts[last].mimetype = read.mimetype
             }
             let touched = conversation.id.kind == .ticket && ticketsTouched.contains(conversation.id.key)
-            if chosen.contains(conversation.id) || touched || ConversationBook.participates(posts: conversation.posts, login: login,
-                                                        latestBody: conversation.posts[last].body) {
-                result.append(conversation)
+            let participates = touched || ConversationBook.participates(posts: conversation.posts, login: login,
+                                                                       latestBody: conversation.posts[last].body)
+            if participates || chosen.contains(conversation.id) {
+                result.append((conversation, participates))
             }
         }
         return result
@@ -222,9 +290,15 @@ final class ConversationStore: ObservableObject {
     }
 
     private func persistChosen() {
+        persistHandled()
         persist()
         if let data = try? JSONEncoder().encode(chosen) {
             defaults.set(data, forKey: Self.chosenKey)
         }
+    }
+
+    private func persistHandled() {
+        let handled = Dictionary(uniqueKeysWithValues: threadHistory.map { ($0.key.storageKey, Array($0.value.handled)) })
+        defaults.set(handled, forKey: Self.handledKey)
     }
 }

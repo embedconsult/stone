@@ -258,6 +258,7 @@ struct RepoDetailView: View {
 
     @State private var currentURL: URL?
     @State private var forumThread: (url: URL, id: ConversationID)?
+    @State private var choiceFailed = false
 
     /// Guards the one-shot automatic self-heal in handleLoadFailure() below
     /// so a genuinely broken remote/repo doesn't retry forever -- reset to
@@ -407,10 +408,12 @@ struct RepoDetailView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
                         if conversations.isChosen(forumThread.id) {
-                            Button("Stop notifying for this thread") { conversations.unchoose(forumThread.id) }
+                            Button("Stop notifying for this thread") {
+                                Task { await conversations.unchoose(forumThread.id, in: store) }
+                            }
                         } else {
                             Button("Notify me of this thread") {
-                                Task { await conversations.choose(forumThread.id, fossilPath: store.fileURL(for: repo).path) }
+                                Task { choiceFailed = !(await conversations.choose(forumThread.id, in: store)) }
                             }
                         }
                     } label: {
@@ -422,6 +425,9 @@ struct RepoDetailView: View {
         }
         .task { await startServer() }
         .task(id: currentURL) { await resolveForumThread(at: currentURL) }
+        .alert("Couldn't read thread history", isPresented: $choiceFailed) {
+            Button("OK", role: .cancel) {}
+        }
         .alert("Go to Path", isPresented: $showingPathPrompt) {
             TextField("/modreq", text: $debugPathInput)
                 .textInputAutocapitalization(.never)
@@ -465,20 +471,26 @@ struct RepoDetailView: View {
               url.host == baseURL.host, url.port == baseURL.port else { return }
         let path = url.path.split(separator: "/")
         guard let page = path.first, page == "forumpost" || page == "forumthread" else { return }
-        let hash = path.count == 2 ? String(path[1]) : URLComponents(url: url, resolvingAgainstBaseURL: false)?
+        let name = path.count == 2 ? String(path[1]) : URLComponents(url: url, resolvingAgainstBaseURL: false)?
             .queryItems?.first { $0.name == "name" }?.value
-        guard path.count <= 2, let hash, !hash.isEmpty,
+        guard path.count <= 2, var hash = name else { return }
+        if hash.first == "[" { hash.removeFirst() }
+        if hash.last == "]" { hash.removeLast() }
+        guard (4...64).contains(hash.utf8.count),
               hash.allSatisfy({ "0123456789abcdefABCDEF".contains($0) }) else { return }
 
         let fossilPath = store.fileURL(for: repo).path
+        let prefix = FossilQuery.quote(hash.lowercased() + "*")
         let root = await Task.detached(priority: .utility) { () -> String? in
-            let prefix = FossilQuery.quote(hash + "%")
+            // Count matching forum artifacts even when they share a root.
             let sql = """
-            SELECT DISTINCT b2.uuid FROM forumpost f JOIN blob b ON b.rid = f.fpid
-            JOIN blob b2 ON b2.rid = f.froot WHERE b.uuid LIKE \(prefix) LIMIT 2
+            SELECT b2.uuid, e.objid FROM blob b JOIN event e ON e.objid = b.rid
+            LEFT JOIN forumpost f ON f.fpid = b.rid LEFT JOIN blob b2 ON b2.rid = f.froot
+            WHERE b.uuid GLOB \(prefix) AND e.type = 'f' LIMIT 2
             """
             let rows = FossilQuery.rows(fossilPath, sql)
-            return rows.count == 1 ? rows.first?.first : nil
+            guard rows.count == 1, let root = rows.first?.first, !root.isEmpty else { return nil }
+            return root
         }.value
         guard !Task.isCancelled, currentURL == url, let root else { return }
         forumThread = (url, ConversationID(repoID: repo.id, kind: .thread, key: root))

@@ -8,8 +8,10 @@ struct ConversationListView: View {
     @EnvironmentObject private var store: RepoStore
     @ObservedObject private var conversations = ConversationStore.shared
     @State private var loading = false
+    @State private var choiceFailed = false
 
     var body: some View {
+        let repos = store.reposByID
         List {
             if shown.isEmpty && !loading {
                 ContentUnavailableView(
@@ -19,15 +21,17 @@ struct ConversationListView: View {
             }
             ForEach(shown) { summary in
                 NavigationLink(value: AppRoute.conversation(summary.id)) {
-                    row(summary)
+                    row(summary, repo: repos[summary.id.repoID])
                 }
                 .contextMenu {
                     if summary.id.kind == .thread {
                         if conversations.isChosen(summary.id) {
-                            Button("Stop notifying for this thread") { conversations.unchoose(summary.id) }
-                        } else if let repo = store.repos.first(where: { $0.id == summary.id.repoID }) {
+                            Button("Stop notifying for this thread") {
+                                Task { await conversations.unchoose(summary.id, in: store) }
+                            }
+                        } else if repos[summary.id.repoID] != nil {
                             Button("Notify me of this thread") {
-                                Task { await conversations.choose(summary.id, fossilPath: store.fileURL(for: repo).path) }
+                                Task { choiceFailed = !(await conversations.choose(summary.id, in: store)) }
                             }
                         }
                     }
@@ -35,7 +39,10 @@ struct ConversationListView: View {
             }
         }
         .listStyle(.plain)
-        .navigationTitle(repoID.flatMap { id in store.repos.first { $0.id == id }?.name } ?? "Conversations")
+        .navigationTitle(repoID.flatMap { repos[$0]?.name } ?? "Conversations")
+        .alert("Couldn't read thread history", isPresented: $choiceFailed) {
+            Button("OK", role: .cancel) {}
+        }
         .overlay { if loading && shown.isEmpty { ProgressView() } }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -67,8 +74,7 @@ struct ConversationListView: View {
         return conversations.summaries.filter { $0.id.repoID == repoID }
     }
 
-    private func row(_ summary: ConversationSummary) -> some View {
-        let repo = store.repos.first { $0.id == summary.id.repoID }
+    private func row(_ summary: ConversationSummary, repo: Repo?) -> some View {
         let own = repo.map { ConversationBook.isOwn(summary.latest, login: ConversationStore.login(for: $0)) } ?? false
         return HStack(alignment: .top, spacing: 10) {
             Circle()

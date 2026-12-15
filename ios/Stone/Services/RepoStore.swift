@@ -69,6 +69,9 @@ final class RepoStore: ObservableObject {
     static let shared = RepoStore()
 
     @Published private(set) var repos: [Repo] = []
+    var reposByID: [UUID: Repo] {
+        Dictionary(repos.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
     @Published var lastSyncLog: String = ""
 
     /// Each repo's most recent finished sync, keyed by repo id. Recorded by
@@ -826,6 +829,10 @@ final class RepoStore: ObservableObject {
         CredentialStore.delete(for: repo.id)
         repos.removeAll { $0.id == repo.id }
         save()
+        let conversations = ConversationStore.shared
+        if conversations.removeChoices(for: repo.id) {
+            Task { await conversations.refreshBadge(in: self) }
+        }
     }
 
     // MARK: - Helpers

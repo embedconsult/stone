@@ -35,6 +35,8 @@ struct SettingsView: View {
     @AppStorage(NotificationManager.notificationsEnabledKey) private var notificationsEnabled = true
 
     var body: some View {
+        let repos = store.reposByID
+        let titles = conversations.titlesByID
         NavigationStack {
             Form {
                 Section {
@@ -82,13 +84,15 @@ struct SettingsView: View {
                         }
                     ForEach(conversations.chosen, id: \.self) { id in
                         VStack(alignment: .leading) {
-                            Text(conversations.summaries.first { $0.id == id }?.title ?? String(id.key.prefix(10)))
-                            Text(store.repos.first { $0.id == id.repoID }?.name ?? "Unknown repository")
+                            Text(titles[id] ?? String(id.key.prefix(10)))
+                            Text(repos[id.repoID]?.name ?? "Unknown repository")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         .swipeActions {
-                            Button("Remove", role: .destructive) { conversations.unchoose(id) }
+                            Button("Remove", role: .destructive) {
+                                Task { await conversations.unchoose(id, in: store) }
+                            }
                         }
                     }
                 } header: {

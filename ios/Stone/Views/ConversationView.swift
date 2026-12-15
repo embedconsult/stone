@@ -19,6 +19,7 @@ struct ConversationView: View {
     @State private var title = ""
     @State private var posts: [ConversationPost] = []
     @State private var loaded = false
+    @State private var choiceFailed = false
     /// The clone's newest post when this screen last loaded
     /// (ConversationReader.newest).
     @State private var newest = ""
@@ -176,14 +177,16 @@ struct ConversationView: View {
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if id.kind == .thread, let fossilPath {
+            if id.kind == .thread, repo != nil {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
                         if conversations.isChosen(id) {
-                            Button("Stop notifying for this thread") { conversations.unchoose(id) }
+                            Button("Stop notifying for this thread") {
+                                Task { await conversations.unchoose(id, in: store) }
+                            }
                         } else {
                             Button("Notify me of this thread") {
-                                Task { await conversations.choose(id, fossilPath: fossilPath) }
+                                Task { choiceFailed = !(await conversations.choose(id, in: store)) }
                             }
                         }
                     } label: {
@@ -266,6 +269,9 @@ struct ConversationView: View {
             Button("OK") { errorText = nil }
         } message: {
             Text(errorText ?? "")
+        }
+        .alert("Couldn't read thread history", isPresented: $choiceFailed) {
+            Button("OK", role: .cancel) {}
         }
         .task { await reload() }
         .onChange(of: conversations.summaries.first { $0.id == id }?.latest.hash) { _, _ in
