@@ -254,8 +254,10 @@ struct RepoDetailView: View {
     /// unrelated visit to this repo doesn't replay a stale deep link.
     @ObservedObject private var deepLinkRouter = DeepLinkRouter.shared
     @ObservedObject private var network = NetworkStatus.shared
+    @ObservedObject private var conversations = ConversationStore.shared
 
     @State private var currentURL: URL?
+    @State private var forumThread: (url: URL, id: ConversationID)?
 
     /// Guards the one-shot automatic self-heal in handleLoadFailure() below
     /// so a genuinely broken remote/repo doesn't retry forever -- reset to
@@ -401,8 +403,25 @@ struct RepoDetailView: View {
                 }
                 .disabled(!network.online || syncing || repo.remoteURL == nil)
             }
+            if let forumThread, forumThread.url == currentURL, baseURL != nil {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        if conversations.isChosen(forumThread.id) {
+                            Button("Stop notifying for this thread") { conversations.unchoose(forumThread.id) }
+                        } else {
+                            Button("Notify me of this thread") {
+                                Task { await conversations.choose(forumThread.id, fossilPath: store.fileURL(for: repo).path) }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel("Thread options")
+                }
+            }
         }
         .task { await startServer() }
+        .task(id: currentURL) { await resolveForumThread(at: currentURL) }
         .alert("Go to Path", isPresented: $showingPathPrompt) {
             TextField("/modreq", text: $debugPathInput)
                 .textInputAutocapitalization(.never)
@@ -438,6 +457,31 @@ struct RepoDetailView: View {
                     }
             }
         }
+    }
+
+    private func resolveForumThread(at url: URL?) async {
+        forumThread = nil
+        guard let url, let baseURL, url.scheme == baseURL.scheme,
+              url.host == baseURL.host, url.port == baseURL.port else { return }
+        let path = url.path.split(separator: "/")
+        guard let page = path.first, page == "forumpost" || page == "forumthread" else { return }
+        let hash = path.count == 2 ? String(path[1]) : URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?.first { $0.name == "name" }?.value
+        guard path.count <= 2, let hash, !hash.isEmpty,
+              hash.allSatisfy({ "0123456789abcdefABCDEF".contains($0) }) else { return }
+
+        let fossilPath = store.fileURL(for: repo).path
+        let root = await Task.detached(priority: .utility) { () -> String? in
+            let prefix = FossilQuery.quote(hash + "%")
+            let sql = """
+            SELECT DISTINCT b2.uuid FROM forumpost f JOIN blob b ON b.rid = f.fpid
+            JOIN blob b2 ON b2.rid = f.froot WHERE b.uuid LIKE \(prefix) LIMIT 2
+            """
+            let rows = FossilQuery.rows(fossilPath, sql)
+            return rows.count == 1 ? rows.first?.first : nil
+        }.value
+        guard !Task.isCancelled, currentURL == url, let root else { return }
+        forumThread = (url, ConversationID(repoID: repo.id, kind: .thread, key: root))
     }
 
     /// Ticket 0bbfd908e6: navigate the local WebView to an arbitrary path

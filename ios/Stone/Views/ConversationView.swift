@@ -176,6 +176,22 @@ struct ConversationView: View {
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            if id.kind == .thread, let fossilPath {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        if conversations.isChosen(id) {
+                            Button("Stop notifying for this thread") { conversations.unchoose(id) }
+                        } else {
+                            Button("Notify me of this thread") {
+                                Task { await conversations.choose(id, fossilPath: fossilPath) }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel("Thread options")
+                }
+            }
             // A session that hasn't ended can be asked for an update in one
             // press.
             if let agentStatus, !agentStatus.isEnded {

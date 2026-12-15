@@ -6,6 +6,8 @@ import UIKit
 /// interval.
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var store: RepoStore
+    @ObservedObject private var conversations = ConversationStore.shared
     @AppStorage("commitAuthor") private var commitAuthor = "stone"
 
     /// Keys and default read by RepoListView's auto-sync loop too -- kept
@@ -30,11 +32,6 @@ struct SettingsView: View {
     @AppStorage(autoSyncSkipsLowPowerKey) private var autoSyncSkipsLowPowerMode = true
     @AppStorage(newForDaysKey) private var newForDays = defaultNewForDays
 
-    /// Ticket 1a55c5d8b8: notify when a repo has a decision or try-this
-    /// waiting for the maintainer. Default true (matches
-    /// NotificationManager.isEnabled's fallback) -- the toggle is how the
-    /// maintainer turns it *off*; permission is asked for separately, once,
-    /// the first time this is (or becomes) true.
     @AppStorage(NotificationManager.notificationsEnabledKey) private var notificationsEnabled = true
 
     var body: some View {
@@ -78,15 +75,26 @@ struct SettingsView: View {
                     Text("A post older than this stops counting as new, read or not. Takes effect at the next sync.")
                 }
                 Section {
-                    Toggle("Maintainer Request Alerts", isOn: $notificationsEnabled)
+                    Toggle("Conversation Alerts", isOn: $notificationsEnabled)
                         .onChange(of: notificationsEnabled) { _, enabled in
                             guard enabled else { return }
                             Task { await NotificationManager.shared.requestAuthorizationIfNeeded() }
                         }
+                    ForEach(conversations.chosen, id: \.self) { id in
+                        VStack(alignment: .leading) {
+                            Text(conversations.summaries.first { $0.id == id }?.title ?? String(id.key.prefix(10)))
+                            Text(store.repos.first { $0.id == id.repoID }?.name ?? "Unknown repository")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .swipeActions {
+                            Button("Remove", role: .destructive) { conversations.unchoose(id) }
+                        }
+                    }
                 } header: {
                     Text("Notifications")
                 } footer: {
-                    Text("After a sync, Stone looks for tickets waiting on you -- a decision to confirm, or something to try. When this is on, it asks iOS once for permission to notify you, then sends one notification per repo when it finds something new. Turn it off to stop asking.")
+                    Text("With none chosen, Stone notifies you about every conversation you take part in. With some chosen, Stone only notifies you about those threads.")
                 }
 
                 Section {

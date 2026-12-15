@@ -1,8 +1,7 @@
 import SwiftUI
 
-/// Every forum thread and ticket the signed-in login takes part in, across
-/// every repo (or just `repoID`'s), newest activity first -- like Messages'
-/// conversation list.
+/// Chosen threads and conversations the signed-in login takes part in,
+/// newest activity first, across every repo or just `repoID`.
 struct ConversationListView: View {
     var repoID: UUID? = nil
 
@@ -16,11 +15,22 @@ struct ConversationListView: View {
                 ContentUnavailableView(
                     "No Conversations",
                     systemImage: "bubble.left.and.bubble.right",
-                    description: Text("Threads and tickets \(loginsText) posted in, or that name \(loginsText) on a For: line, show up here after a sync."))
+                    description: Text("Chosen threads and conversations \(loginsText) posted in or that name \(loginsText) on a For: line show up here after a sync."))
             }
             ForEach(shown) { summary in
                 NavigationLink(value: AppRoute.conversation(summary.id)) {
                     row(summary)
+                }
+                .contextMenu {
+                    if summary.id.kind == .thread {
+                        if conversations.isChosen(summary.id) {
+                            Button("Stop notifying for this thread") { conversations.unchoose(summary.id) }
+                        } else if let repo = store.repos.first(where: { $0.id == summary.id.repoID }) {
+                            Button("Notify me of this thread") {
+                                Task { await conversations.choose(summary.id, fossilPath: store.fileURL(for: repo).path) }
+                            }
+                        }
+                    }
                 }
             }
         }
