@@ -1271,6 +1271,36 @@ enum HostCache {
     private static let lock = NSLock()
     private static var tasks: [String: (task: URLSessionDownloadTask, size: Int64, watch: NSKeyValueObservation)] = [:]
     private static var failed: [String: (message: String, size: Int64)] = [:]
+    /// At most this many transfers (gets and adds) run at once; the rest
+    /// wait in order, answering "fetching" with 0 received. A transfer's
+    /// 30-minute limit runs from its start, so a burst (media's Download
+    /// all: about 2,900 gets in one POST) mustn't start them all at once.
+    static let transferLimit = 4
+    private static var waiting: [URLSessionDownloadTask] = []
+    private static var started: Set<Int> = []
+
+    /// Queues `task` and starts what fits. Under the lock.
+    private static func enqueue(_ task: URLSessionDownloadTask) {
+        waiting.append(task)
+        startWaiting()
+    }
+
+    /// A transfer ended (done, failed or cancelled, started or not): start
+    /// the next. Under the lock.
+    private static func finished(_ id: Int) {
+        started.remove(id)
+        startWaiting()
+    }
+
+    private static func startWaiting() {
+        while started.count < transferLimit, !waiting.isEmpty {
+            let task = waiting.removeFirst()
+            guard task.state == .suspended else { continue } // cancelled while waiting
+            started.insert(task.taskIdentifier)
+            task.resume()
+        }
+    }
+
     private static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
@@ -1480,6 +1510,7 @@ enum HostCache {
             let outcome = check(sha3, size, location, response, error)
             lock.lock()
             defer { lock.unlock() }
+            finished(mine)
             // ...then publish only if this transfer is still the current one
             // and someone still holds a reference (drop can't be undone).
             guard let current = tasks[sha3], current.task.taskIdentifier == mine else { return }
@@ -1505,7 +1536,7 @@ enum HostCache {
         tasks[sha3] = (task, size, watch)
         failed[sha3] = nil
         addRef(app, sha3)
-        task.resume()
+        enqueue(task)
         return ["state": "fetching", "received": 0, "size": size]
     }
 
@@ -1607,6 +1638,7 @@ enum HostCache {
             }
             lock.lock()
             defer { lock.unlock() }
+            finished(mine)
             guard let current = adds[key], current.task.taskIdentifier == mine else { return }
             current.watch.invalidate()
             adds[key] = nil
@@ -1629,7 +1661,7 @@ enum HostCache {
             if observed.countOfBytesReceived > limit { observed.cancel() }
         }
         adds[key] = (task, limit, reserve, watch)
-        task.resume()
+        enqueue(task)
         return ["state": "fetching", "received": 0, "size": NSNull()]
     }
     /// Bytes held by verified files.
