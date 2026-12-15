@@ -435,6 +435,13 @@ enum ConversationBook {
         return posts.filter { !isOwn($0, login: login) && !notified.contains($0.hash) }
     }
 
+    static func handleChosen(_ posts: [ConversationPost], login: String,
+                             handled: inout Set<String>) -> [ConversationPost] {
+        let fresh = newForNotification(posts, login: login, notified: handled)
+        handled.formUnion(posts.map(\.hash))
+        return fresh
+    }
+
     /// Whether `login` takes part: it wrote a post (including the first), or
     /// the latest post names it on a `For:` line.
     static func participates(posts: [ConversationPost], login: String, latestBody: String?) -> Bool {

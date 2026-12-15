@@ -93,10 +93,14 @@ final class NotificationManager: NSObject {
     /// New posts by someone else in one conversation (ConversationStore's
     /// after-sync scan). One notification per conversation, replacing any
     /// earlier one for it, like Messages; tapping it opens the conversation.
-    func post(for repo: Repo, conversation: ConversationSummary, newPosts: [ConversationPost]) async {
-        guard isEnabled, let newest = newPosts.last else { return }
+    @MainActor
+    func post(for repo: Repo, conversation: ConversationSummary, newPosts: () -> [ConversationPost]) async {
+        guard isEnabled else { return }
         let settings = await center.notificationSettings()
         guard settings.authorizationStatus == .authorized else { return }
+        // The chosen threads may have changed while checking authorization.
+        let newPosts = newPosts()
+        guard let newest = newPosts.last else { return }
 
         let content = UNMutableNotificationContent()
         content.title = conversation.title

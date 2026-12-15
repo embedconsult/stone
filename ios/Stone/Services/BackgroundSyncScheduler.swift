@@ -143,10 +143,19 @@ enum BackgroundSyncScheduler {
         HangLog.doing("conversation scan done")
         store.appendRequestScanTiming(ran: true, seconds: Date().timeIntervalSince(scanStartedAt))
         for outcome in outcomes {
-            await NotificationManager.shared.post(for: outcome.repo, conversation: outcome.summary,
-                                                  newPosts: outcome.posts)
+            await NotificationManager.shared.post(for: outcome.repo, conversation: outcome.summary) {
+                let repoIDs = Set(store.repos.map(\.id))
+                let chosen = conversations.chosen.filter { repoIDs.contains($0.repoID) }
+                guard repoIDs.contains(outcome.repo.id),
+                      shouldNotify(outcome.summary.id, chosen: chosen) else { return [] }
+                return conversations.postsToNotify(outcome)
+            }
         }
         await NotificationManager.shared.updateBadge(conversations.totalUnread)
+    }
+
+    static func shouldNotify(_ id: ConversationID, chosen: [ConversationID]) -> Bool {
+        chosen.isEmpty || (id.kind == .thread && chosen.contains(id))
     }
 }
 

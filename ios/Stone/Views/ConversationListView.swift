@@ -1,31 +1,48 @@
 import SwiftUI
 
-/// Every forum thread and ticket the signed-in login takes part in, across
-/// every repo (or just `repoID`'s), newest activity first -- like Messages'
-/// conversation list.
+/// Chosen threads and conversations the signed-in login takes part in,
+/// newest activity first, across every repo or just `repoID`.
 struct ConversationListView: View {
     var repoID: UUID? = nil
 
     @EnvironmentObject private var store: RepoStore
     @ObservedObject private var conversations = ConversationStore.shared
     @State private var loading = false
+    @State private var choiceFailed = false
 
     var body: some View {
+        let repos = store.reposByID
         List {
             if shown.isEmpty && !loading {
                 ContentUnavailableView(
                     "No Conversations",
                     systemImage: "bubble.left.and.bubble.right",
-                    description: Text("Threads and tickets \(loginsText) posted in, or that name \(loginsText) on a For: line, show up here after a sync."))
+                    description: Text("Chosen threads and conversations \(loginsText) posted in or that name \(loginsText) on a For: line show up here after a sync."))
             }
             ForEach(shown) { summary in
                 NavigationLink(value: AppRoute.conversation(summary.id)) {
-                    row(summary)
+                    row(summary, repo: repos[summary.id.repoID])
+                }
+                .contextMenu {
+                    if summary.id.kind == .thread {
+                        if conversations.isChosen(summary.id) {
+                            Button("Stop notifying for this thread") {
+                                Task { await conversations.unchoose(summary.id, in: store) }
+                            }
+                        } else if repos[summary.id.repoID] != nil {
+                            Button("Notify me of this thread") {
+                                Task { choiceFailed = !(await conversations.choose(summary.id, in: store)) }
+                            }
+                        }
+                    }
                 }
             }
         }
         .listStyle(.plain)
-        .navigationTitle(repoID.flatMap { id in store.repos.first { $0.id == id }?.name } ?? "Conversations")
+        .navigationTitle(repoID.flatMap { repos[$0]?.name } ?? "Conversations")
+        .alert("Couldn't read thread history", isPresented: $choiceFailed) {
+            Button("OK", role: .cancel) {}
+        }
         .overlay { if loading && shown.isEmpty { ProgressView() } }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -57,8 +74,7 @@ struct ConversationListView: View {
         return conversations.summaries.filter { $0.id.repoID == repoID }
     }
 
-    private func row(_ summary: ConversationSummary) -> some View {
-        let repo = store.repos.first { $0.id == summary.id.repoID }
+    private func row(_ summary: ConversationSummary, repo: Repo?) -> some View {
         let own = repo.map { ConversationBook.isOwn(summary.latest, login: ConversationStore.login(for: $0)) } ?? false
         return HStack(alignment: .top, spacing: 10) {
             Circle()

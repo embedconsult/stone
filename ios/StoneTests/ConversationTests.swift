@@ -156,6 +156,88 @@ final class ConversationTests: XCTestCase {
         XCTAssertEqual(ConversationBook.newForNotification(posts, login: "stone", notified: ["a", "c"]), [])
     }
 
+    @MainActor
+    func testChosenThreadsStartEmptyAndRoundTrip() async throws {
+        let suite = "ConversationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let id = ConversationID(repoID: UUID(), kind: .thread, key: "thread-a")
+        let store = ConversationStore(defaults: defaults)
+        XCTAssertTrue(store.chosen.isEmpty)
+        XCTAssertFalse(store.isChosen(id))
+
+        let failed = await store.choose(id) { nil }
+        XCTAssertFalse(failed)
+        XCTAssertTrue(store.chosen.isEmpty)
+
+        let chosen = await store.choose(id) { ["old-post"] }
+        XCTAssertTrue(chosen)
+        _ = await store.choose(id) { ["old-post"] }
+        let reloaded = ConversationStore(defaults: defaults)
+        XCTAssertEqual(reloaded.chosen, [id])
+        XCTAssertTrue(reloaded.isChosen(id))
+
+        reloaded.unchoose(id)
+        XCTAssertTrue(ConversationStore(defaults: defaults).chosen.isEmpty)
+    }
+
+    @MainActor
+    func testOnlyThreadsCanBeChosen() async throws {
+        let suite = "ConversationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let ticket = ConversationID(repoID: UUID(), kind: .ticket, key: "ticket-a")
+        let store = ConversationStore(defaults: defaults)
+
+        let chosen = await store.choose(ticket) { ["old-post"] }
+
+        XCTAssertFalse(chosen)
+        XCTAssertFalse(store.isChosen(ticket))
+        XCTAssertTrue(ConversationStore(defaults: defaults).chosen.isEmpty)
+    }
+
+    func testNotificationsAreLimitedToChosenThreadsWhenSet() {
+        let repoID = UUID()
+        let thread = ConversationID(repoID: repoID, kind: .thread, key: "thread-a")
+        let other = ConversationID(repoID: repoID, kind: .thread, key: "thread-b")
+        let ticket = ConversationID(repoID: repoID, kind: .ticket, key: "ticket-a")
+        let ids = [other, thread, ticket]
+
+        XCTAssertEqual(ids.filter { BackgroundSyncScheduler.shouldNotify($0, chosen: []) }, ids)
+        XCTAssertEqual(ids.filter { BackgroundSyncScheduler.shouldNotify($0, chosen: [thread, ticket]) }, [thread])
+    }
+
+    func testChosenThreadsNotifyOnceForLaterPostsByOthers() {
+        let old = post("old-post", "peer", 1)
+        let reply = post("new-reply", "peer", 2)
+        let own = post("own-reply", "Stone", 3)
+        var handled: Set<String> = [old.hash]
+
+        XCTAssertEqual(ConversationBook.handleChosen([old], login: "stone", handled: &handled), [])
+        let posts = [old, reply, own]
+        XCTAssertEqual(ConversationBook.handleChosen(posts, login: "stone", handled: &handled), [reply])
+        XCTAssertEqual(handled, Set(posts.map(\.hash)))
+        XCTAssertEqual(ConversationBook.handleChosen(posts, login: "stone", handled: &handled), [])
+    }
+
+    @MainActor
+    func testChoosingDuringScanSuppressesSeededHistory() async throws {
+        let suite = "ConversationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ConversationStore(defaults: defaults)
+        let repo = Repo(name: "Example", fileName: "example.fossil")
+        let id = ConversationID(repoID: repo.id, kind: .thread, key: "thread-a")
+        let old = post("old-post", "peer", 1)
+        let reply = post("new-reply", "peer", 2)
+        let summary = ConversationSummary(id: id, title: "Thread", latest: reply, unread: 2)
+        let outcome = ConversationStore.NewPosts(repo: repo, summary: summary, posts: [old, reply])
+
+        _ = await store.choose(id) { [old.hash] }
+        XCTAssertEqual(store.postsToNotify(outcome), [reply])
+        XCTAssertEqual(store.postsToNotify(outcome), [])
+    }
+
     func testTakingPartMeansPostingOrBeingNamed() {
         let posts = [post("a", "opus", 1)]
         XCTAssertTrue(ConversationBook.participates(posts: posts, login: "opus", latestBody: nil))

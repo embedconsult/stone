@@ -11,6 +11,13 @@ enum FossilQuery {
     /// `[[String]]`. Empty on any failure: a missing file, bad SQL, or a table
     /// this clone doesn't have all read as "nothing here".
     static func rows(_ fossilPath: String, _ sql: String) -> [[String]] {
+        ownRows(fossilPath, sql) ?? []
+    }
+
+    /// As `rows`, but nil when the read failed, for a caller that must not
+    /// take a failure for "nothing here". Stone's own read: unlike `read`,
+    /// it sees private and shunned artifacts, as the conversation scan does.
+    static func ownRows(_ fossilPath: String, _ sql: String) -> [[String]]? {
         var outPtr: UnsafeMutablePointer<CChar>?
         let rc = fossilPath.withCString { pathC in
             sql.withCString { sqlC in
@@ -18,7 +25,7 @@ enum FossilQuery {
             }
         }
         defer { if let outPtr { free(outPtr) } }
-        guard rc == 0, let outPtr else { return [] }
+        guard rc == 0, let outPtr else { return nil }
         let text = String(cString: outPtr)
         guard !text.isEmpty else { return [] }
         return text.split(separator: "\u{1E}").map {
