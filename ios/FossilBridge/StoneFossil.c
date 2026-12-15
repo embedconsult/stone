@@ -888,37 +888,53 @@ static int query_buf_append_base64(char **b, size_t *l, size_t *c, const unsigne
 }
 static void shell_content(sqlite3_context *ctx, int argc, sqlite3_value **argv);
 
-/* What an app may not read: private artifacts (forum posts awaiting
- * moderation, private branches) and shunned ones (stone a5a1b65c55, for
- * social-badge, Dec 15). Each Fossil table keyed by an artifact is shadowed
- * by a temporary view of the same name without those rows. A name SQLite
- * looks up in temp first, so the app's SQL reads the view unchanged. */
-static const char *const app_hidden_tables[][2] = {
-    {"blob", "rid"}, {"delta", "rid"}, {"event", "objid"}, {"forumpost", "fpid"},
-    {"mlink", "mid"}, {"plink", "cid"}, {"leaf", "rid"}, {"tagxref", "rid"},
-    {"backlink", "srcid"}, {"attachment", "attachid"}, {"ticketchng", "tkt_rid"},
-    {"cherrypick", "childid"}, {"unclustered", "rid"}, {"unsent", "rid"},
-    {"phantom", "rid"}, {"orphan", "rid"},
+/* What an app may not read (stone a5a1b65c55, for social-badge, Dec 15):
+ * private artifacts (forum posts awaiting moderation, private branches),
+ * shunned ones, and secrets (the user table's password hashes and login
+ * cookies; config rows holding a password or the captcha secret). Each table
+ * listed is shadowed by a temporary view of the same name keeping only the
+ * rows where its condition holds. SQLite looks a name up in temp first, so an
+ * app's SQL reads the view unchanged. */
+#define APP_SHOWN(key) key " NOT IN (SELECT rid FROM main.private UNION " \
+    "SELECT rid FROM main.blob WHERE uuid IN (SELECT uuid FROM main.shun))"
+static const char *const app_views[][2] = {
+    {"blob", APP_SHOWN("rid")}, {"delta", APP_SHOWN("rid")}, {"event", APP_SHOWN("objid")},
+    {"forumpost", APP_SHOWN("fpid")}, {"mlink", APP_SHOWN("mid")}, {"plink", APP_SHOWN("cid")},
+    {"leaf", APP_SHOWN("rid")}, {"tagxref", APP_SHOWN("rid")}, {"backlink", APP_SHOWN("srcid")},
+    {"attachment", APP_SHOWN("attachid")}, {"ticketchng", APP_SHOWN("tkt_rid")},
+    {"cherrypick", APP_SHOWN("childid")}, {"unclustered", APP_SHOWN("rid")},
+    {"unsent", APP_SHOWN("rid")}, {"phantom", APP_SHOWN("rid")}, {"orphan", APP_SHOWN("rid")},
+    /* Fossil's names (url.c, login.c, captcha.c, Fossil 2.26). */
+    {"config", "name NOT IN ('last-sync-pw', 'parent-project-pw') AND name NOT GLOB 'sync-pw:*' "
+               "AND name NOT GLOB 'captcha-secret*'"},
 };
-#define APP_HIDDEN_COUNT (sizeof app_hidden_tables / sizeof app_hidden_tables[0])
+#define APP_VIEW_COUNT (sizeof app_views / sizeof app_views[0])
 
 static int app_view_name(const char *name) {
-    for (size_t i = 0; i < APP_HIDDEN_COUNT; i++)
-        if (strcmp(name, app_hidden_tables[i][0]) == 0) return 1;
+    for (size_t i = 0; i < APP_VIEW_COUNT; i++)
+        if (strcmp(name, app_views[i][0]) == 0) return 1;
     return 0;
 }
 
+/* Columns no app reads, view or not: a login's password hash and its
+ * session cookie. Login names and capabilities stay readable. */
+static int app_secret_column(const char *table, const char *column) {
+    return strcmp(table, "user") == 0 &&
+           (strcmp(column, "pw") == 0 || strcmp(column, "cookie") == 0 || strcmp(column, "cexpire") == 0);
+}
+
 /* After setup an app's SQL may read, and nothing else: a real table that a
- * view shadows only through that view (main.blob is refused), private and
- * shun never, and no temp object made or dropped, so a view can't be taken
- * away. A refusal fails the query with SQLite's "not authorized" or
- * "access to ... is prohibited", never fewer rows. */
+ * view shadows only through that view (main.blob is refused), private, shun
+ * and the secret columns never, and no temp object made or dropped, so a view
+ * can't be taken away. A refusal fails the query with SQLite's "not
+ * authorized" or "access to ... is prohibited", never fewer rows. */
 static int app_authorize(void *unused, int action, const char *a, const char *b,
                          const char *db, const char *view) {
     (void)unused;
     switch (action) {
     case SQLITE_READ:
         if (db == NULL || strcmp(db, "main") != 0 || a == NULL) return SQLITE_OK;
+        if (b != NULL && app_secret_column(a, b)) return SQLITE_DENY;
         if (strcmp(a, "private") != 0 && strcmp(a, "shun") != 0 && !app_view_name(a)) return SQLITE_OK;
         /* A table named but no column read (count(*), EXISTS): SQLite asks
          * with column "" and no view, even inside a view, so this must pass.
@@ -940,17 +956,16 @@ static int app_authorize(void *unused, int action, const char *a, const char *b,
 
 /* Makes the views, then sets the authorizer; -1 if a view can't be made, so
  * an app never reads a repository unfiltered. A table this repository
- * doesn't have (forumpost before its first post) gets no view. */
+ * doesn't have (forumpost before its first post) gets no view; a read of it
+ * then fails, as without the view. */
 static int app_hide(sqlite3 *db) {
-    for (size_t i = 0; i < APP_HIDDEN_COUNT; i++) {
-        char *sql = sqlite3_mprintf(
-            "CREATE TEMP VIEW IF NOT EXISTS \"%w\" AS SELECT * FROM main.\"%w\" WHERE \"%w\" NOT IN "
-            "(SELECT rid FROM main.private UNION SELECT rid FROM main.blob WHERE uuid IN (SELECT uuid FROM main.shun))",
-            app_hidden_tables[i][0], app_hidden_tables[i][0], app_hidden_tables[i][1]);
+    for (size_t i = 0; i < APP_VIEW_COUNT; i++) {
+        char *sql = sqlite3_mprintf("CREATE TEMP VIEW IF NOT EXISTS \"%w\" AS SELECT * FROM main.\"%w\" WHERE %s",
+                                    app_views[i][0], app_views[i][0], app_views[i][1]);
         sqlite3_stmt *exists = NULL;
         int have = sqlite3_prepare_v2(db, "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?1",
                                       -1, &exists, NULL) == SQLITE_OK &&
-                   sqlite3_bind_text(exists, 1, app_hidden_tables[i][0], -1, SQLITE_STATIC) == SQLITE_OK &&
+                   sqlite3_bind_text(exists, 1, app_views[i][0], -1, SQLITE_STATIC) == SQLITE_OK &&
                    sqlite3_step(exists) == SQLITE_ROW;
         sqlite3_finalize(exists);
         int rc = sql == NULL ? SQLITE_NOMEM : have ? sqlite3_exec(db, sql, NULL, NULL, NULL) : SQLITE_OK;

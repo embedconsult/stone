@@ -385,6 +385,39 @@ unless (own = output(app_sql, ["own", frepo, "SELECT count(*) FROM forumpost;"])
   failed = true
 end
 puts "PASS: apps don't see private or shunned artifacts; Stone's own reads do." unless failed
+
+section "Apps don't read password hashes, login cookies or secret config rows..."
+run!(FOSSIL, ["sql", "-R", frepo, "UPDATE user SET pw='hash-of-secret', cookie='cookie-secret', cexpire=1; " \
+  "INSERT OR REPLACE INTO config(name, value) VALUES('last-sync-pw', 'pw1'), ('parent-project-pw', 'pw2'), " \
+  "('sync-pw:https://example.com', 'pw3'), ('captcha-secret', 's1'), ('captcha-secret-2', 's2');"], quiet: true)
+secrets_before = failed
+secret_rows = "('last-sync-pw', 'parent-project-pw', 'sync-pw:https://example.com', 'captcha-secret', 'captcha-secret-2')"
+{"SELECT count(*) > 0 FROM user WHERE login <> '' AND cap IS NOT NULL;"    => "1",
+ "SELECT count(*) FROM config WHERE name IN #{secret_rows};"               => "0",
+ "SELECT count(*) FROM config WHERE value IN ('pw1','pw2','pw3','s1','s2');" => "0",
+ "SELECT length(value) FROM config WHERE name='project-code';"             => "40"}.each do |sql, want|
+  {"query" => "query", "fossil sql" => "print"}.each do |path, mode|
+    got = (mode == "query" ? output(app_sql, ["query", frepo, sql]) : output(app_sql, ["print", frepo, "list", sql])).strip
+    unless got == want
+      puts "DIFFERS: an app's #{path} #{sql} gave #{got.inspect}, not #{want.inspect}"
+      failed = true
+    end
+  end
+end
+["SELECT pw FROM user;", "SELECT cookie FROM user;", "SELECT cexpire FROM user;", "SELECT * FROM user;",
+ "SELECT login FROM user WHERE pw <> '';", "SELECT value FROM main.config;"].each do |sql|
+  got = output(app_sql, ["query", frepo, sql])
+  shell = output(app_sql, ["print", frepo, "list", sql])
+  unless got.starts_with?("Error: ") && shell.lines.any?(&.starts_with?("Error: "))
+    puts "DIFFERS: an app's #{sql} must be refused, gave #{got.strip.inspect} / #{shell.strip.inspect}"
+    failed = true
+  end
+end
+unless output(app_sql, ["own", frepo, "SELECT value FROM config WHERE name='last-sync-pw';"]).strip == "pw1"
+  puts "DIFFERS: Stone's own read must still see last-sync-pw"
+  failed = true
+end
+puts "PASS: apps don't see secrets; login names, capabilities and other config rows stay readable." if failed == secrets_before && !failed
 File.write("#{WORK}/post.md", "# Post\n\nA [link](https://example.com) and **bold** text.\n")
 failed = true unless Process.run(app_sql, ["markdown", repo, "#{WORK}/post.md", "200"], output: STDOUT, error: STDERR).success?
 run!(app_sql, ["stress", repo, "5"])
