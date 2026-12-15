@@ -908,7 +908,12 @@ static void shell_content(sqlite3_context *ctx, int argc, sqlite3_value **argv);
  * - Names are matched as Fossil's schema spells them (lower case).
  * - A view has no rowid of its own (SELECT rowid FROM mlink), and content()
  *   of a visible artifact whose delta base was shunned after the last
- *   rebuild is NULL. */
+ *   rebuild is NULL.
+ * - When a forum post's newest revision is hidden (a pending edit, or a
+ *   deletion shunned after the last rebuild), its forumpost row is hidden
+ *   too, so an app sees the previous revision as the newest and shows that
+ *   text. Fossil's own forum shows a placeholder or nothing. Asked for by
+ *   social-badge; left, as rare on a phone clone. */
 #define APP_SHOWN(key) key " NOT IN (SELECT rid FROM main.private UNION " \
     "SELECT rid FROM main.blob WHERE uuid IN (SELECT uuid FROM main.shun))"
 static const char *const app_views[][2] = {
