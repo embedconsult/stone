@@ -138,6 +138,9 @@ int stone_fossil_query(const char *repo_path, const char *sql, char **out_text);
  * $name): a whole number as an integer, anything else as text. A count
  * that differs from the query's parameters fails, naming both counts.
  * Fossil's content() is available, as in stone_fossil_query_shell.
+ * Both app reads leave out private artifacts (forum posts awaiting
+ * moderation) and shunned ones, and refuse any value read from the private
+ * and shun tables, or from an artifact table past Stone's view of it.
  */
 int stone_fossil_query_why(const char *repo_path, const char *sql, const char *const *args, int nargs,
                            char **out_text, char **why_text);

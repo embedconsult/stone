@@ -10,6 +10,9 @@
  *   driver print REPO MODE SQL     prints stone_fossil_query_shell's answer,
  *                                  for linux-crosslink-test.cr to compare with
  *                                  the Fossil CLI's
+ *   driver query REPO SQL          stone_fossil_query_why's rows (an app's
+ *                                  console_host.query), or its Error: line
+ *   driver own REPO SQL            stone_fossil_query's rows (Stone's own read)
  *   driver markdown REPO FILE N  Fossil's markdown render of FILE, N times
  *   driver stress REPO SECONDS     the Console's two imports in a loop
  *                                  while 4 threads read the repository
@@ -44,6 +47,18 @@ int main(int argc, char **argv) {
         int rc = stone_fossil_query_shell(argv[2], argv[4], argv[3], &out);
         fputs(out ? out : "", stdout);
         free(out);
+        return rc == 0 ? 0 : 1;
+    }
+    if (argc == 4 && (!strcmp(argv[1], "query") || !strcmp(argv[1], "own"))) {
+        /* An app's console_host.query (query), or Stone's own read (own),
+         * rows as lines of fields split by "|". */
+        char *out = NULL, *why = NULL;
+        int rc = !strcmp(argv[1], "query") ? stone_fossil_query_why(argv[2], argv[3], NULL, 0, &out, &why)
+                                           : stone_fossil_query(argv[2], argv[3], &out);
+        for (char *p = out; p && *p; p++) putchar(*p == '\x1E' ? '\n' : *p == '\x1F' ? '|' : *p);
+        if (why) puts(why);
+        free(out);
+        free(why);
         return rc == 0 ? 0 : 1;
     }
     if (argc == 5 && !strcmp(argv[1], "markdown")) {
