@@ -88,7 +88,9 @@ final class ConversationStore: ObservableObject {
                 SELECT b.uuid FROM forumpost f JOIN blob b ON b.rid = f.fpid
                 JOIN blob root ON root.rid = f.froot WHERE root.uuid = \(FossilQuery.quote(id.key))
                 """
-                return try? FossilQuery.read(path, sql).get().compactMap(\.first)
+                // Stone's own read, as the scan's: the app-filtered read would leave
+                // out private posts the scan then sees as new.
+                return FossilQuery.ownRows(path, sql)?.compactMap(\.first)
             }.value
             guard let history, store.reposByID[id.repoID] != nil else { return nil }
             return Set(history)
