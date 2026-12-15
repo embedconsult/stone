@@ -16,8 +16,8 @@
 #   inventory  HTTPS address of the release's file list (release.txt)
 #
 # Hello stays in ios/Stone/Apps/hello, in source.
-# The Console: ocx-console's public wasm release, with the Lab (code cells beside their text on a wide screen, and Lab print), the ⋯ menu, moving Lab charts, full screen by stone-full-screen meta, phone fixes, and Lab ci= taking a branch (accepted Dec 15, ocx-console 50c387bba9).
-console ocx-console e1698e438fd8fab4b9628b088e73fa4862a487e7 25d4d63299d03f9df9e55bf48686de825b32781f71ff8b948c5021620fea6594 53647afbbd949ce338b13178e9044805a1b970aff937c4c2e01462d83f4bf2fb https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/25d4d63299d0/app.wasm https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/25d4d63299d0/release.txt
+# The Console: ocx-console's public wasm release, with the Lab (code cells beside their text on a wide screen, Lab print, and a Sync button when this phone lacks the notebook's check-in, by console_host.sync), a faster At a glance, chat waits from the newest line, the ⋯ menu, moving Lab charts, full screen by stone-full-screen meta, and Lab ci= taking a branch (accepted Dec 15, ocx-console d16af3151b).
+console ocx-console e1698e438fd8fab4b9628b088e73fa4862a487e7 24c04c9392debd0bad3df178b435eef11eab84093b296588be93073cadba85d2 439d6dd4ca96a34bff910032c9e2144820f44989e9d8191b50967e073e17d19f https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/24c04c9392de/app.wasm https://ollama.openbeagle.org/ocx-console/ext/ocx2-cgi/wasm/console/24c04c9392de/release.txt
 
 # Baseball Beagle: the scorer, practice mode, asks for full screen; adds catcher's interference, foul bunt, pitch type and zone, time and run limits, scorer's calls (accepted Dec 12).
 baseball-beagle baseball-beagle 1ac36d7e6c75befd23e722595e397bc1d91abdf6 6a527bf9e15c2cdaff1fad5ebc2e5b7b42c7c7944eaa53b086d92462e1a73644 fd51112ff9f934c1bff0af3b832a2ea54e8543f3e8f4babdade72fa98b2d38ac https://ollama.openbeagle.org/baseball-beagle/ext/ocx2-cgi/wasm/baseball-beagle/6a527bf9e15c/app.wasm https://ollama.openbeagle.org/baseball-beagle/ext/ocx2-cgi/wasm/baseball-beagle/6a527bf9e15c/release.txt
