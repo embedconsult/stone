@@ -26,6 +26,7 @@
 #     ends and says why (forum bf03cfb54e).
 #   linux-app-sql-driver.c             an app's fossil sql is answered as
 #     Fossil's shell answers it, without the shell (forum b8f7b45dab).
+require "digest/md5"
 require "file_utils"
 
 SRC    = "vendor/fossil-src-2.26"
@@ -306,6 +307,84 @@ unless output(app_sql, ["print", repo, "list", "ATTACH '#{repo}' AS other; SELEC
   failed = true
 end
 puts "PASS: answers match Fossil's shell in .mode list, json and quote." unless failed
+
+section "Apps don't read private or shunned artifacts (stone a5a1b65c55)..."
+# Four forum posts: one shown; its edit, shunned after the last rebuild (so
+# still in blob); one awaiting moderation (Fossil makes it private); and one
+# shunned before the rebuild, which drops it. test-content-put needs a checkout.
+frepo = "#{WORK}/forum-hide.fossil"
+fco = "#{WORK}/forum-co"
+File.delete(frepo) if File.exists?(frepo)
+FileUtils.rm_rf(fco)
+Dir.mkdir_p(fco)
+run!(FOSSIL, ["init", frepo], quiet: true)
+run!(FOSSIL, ["open", "--nested", frepo], chdir: fco, quiet: true)
+forum_post = ->(title : String, text : String, prev : String?) do
+  body = String.build do |b|
+    b << "D 2026-12-15T12:00:00\n" << "H " << title.gsub(" ", "\\s") << "\n" << "N text/x-markdown\n"
+    b << "P " << prev << "\n" if prev
+    b << "U alice\n" << "W " << text.bytesize << "\n" << text << "\n"
+  end
+  card = body + "Z #{Digest::MD5.hexdigest(body)}\n"
+  file = "#{WORK}/forum-card.txt"
+  File.write(file, card)
+  run!(FOSSIL, ["test-content-put", file], chdir: fco, quiet: true)
+  read!(FOSSIL, ["sql", "-R", frepo, "SELECT uuid FROM blob ORDER BY rid DESC LIMIT 1;"]).strip.strip("'")
+end
+shown = forum_post.call("Shown", "A post.", nil)
+edit = forum_post.call("Shown", "A post, edited.", shown)
+pending = forum_post.call("Pending", "Awaiting moderation.", nil)
+shunned = forum_post.call("Shunned", "Shunned post.", nil)
+run!(FOSSIL, ["sql", "-R", frepo, "INSERT INTO private(rid) SELECT rid FROM blob WHERE uuid='#{pending}'; " \
+                                  "INSERT INTO shun(uuid, mtime) VALUES('#{shunned}', 0);"], quiet: true)
+run!(FOSSIL, ["rebuild", frepo], quiet: true)
+if read!(FOSSIL, ["sql", "-R", frepo, "SELECT count(*) FROM forumpost;"]).strip != "3"
+  # rebuild drops a shunned artifact's blob; the pending one must stay.
+  puts "DIFFERS: the test repository needs 3 forum posts, has " +
+       read!(FOSSIL, ["sql", "-R", frepo, "SELECT count(*) FROM forumpost;"]).strip
+  failed = true
+end
+# A shunned artifact that's still in blob: one shunned after the last rebuild.
+run!(FOSSIL, ["sql", "-R", frepo, "INSERT INTO shun(uuid, mtime) VALUES('#{edit}', 0);"], quiet: true)
+hidden = "('#{pending}', '#{edit}')"
+{"SELECT count(*) FROM forumpost;"                                                     => "1",
+ "SELECT count(*) FROM event WHERE type='f';"                                         => "1",
+ "SELECT count(*) FROM blob WHERE uuid IN #{hidden};"                                 => "0",
+ "SELECT count(*) FROM blob WHERE uuid='#{shown}';"                                   => "1",
+ "SELECT content('#{pending}') IS NULL, content('#{edit}') IS NULL, content('#{shown}') IS NULL;" => "1|1|0",
+ "SELECT count(*) FROM forumpost WHERE fpid IN (SELECT rid FROM blob WHERE uuid IN #{hidden});" => "0"}.each do |sql, want|
+  got = output(app_sql, ["query", frepo, sql]).strip
+  unless got == want
+    puts "DIFFERS: an app's query #{sql} gave #{got.inspect}, not #{want.inspect}"
+    failed = true
+  end
+  shell = output(app_sql, ["print", frepo, "list", sql]).strip
+  unless shell == want
+    puts "DIFFERS: an app's fossil sql #{sql} gave #{shell.inspect}, not #{want.inspect}"
+    failed = true
+  end
+end
+# Any value read past a view is refused; a bare count(*) isn't (it reads
+# no value, and SQLite can't tell it from a view's own).
+["SELECT uuid FROM main.blob;", "SELECT rid FROM private;", "SELECT uuid FROM shun;",
+ "SELECT fpid FROM main.forumpost;", "SELECT rowid FROM main.mlink;", "DROP VIEW temp.blob;",
+ "CREATE TEMP VIEW x AS SELECT 1;"].each do |sql|
+  got = output(app_sql, ["query", frepo, sql])
+  unless got.starts_with?("Error: ")
+    puts "DIFFERS: an app's query #{sql} must be refused, gave #{got.strip.inspect}"
+    failed = true
+  end
+  shell = output(app_sql, ["print", frepo, "list", "#{sql} SELECT count(*) FROM blob;"])
+  unless shell.lines.any?(&.starts_with?("Error: "))
+    puts "DIFFERS: an app's fossil sql #{sql} must be refused, gave #{shell.strip.inspect}"
+    failed = true
+  end
+end
+unless (own = output(app_sql, ["own", frepo, "SELECT count(*) FROM forumpost;"]).strip) == "3"
+  puts "DIFFERS: Stone's own read must see all 3 forum posts, saw #{own.inspect}"
+  failed = true
+end
+puts "PASS: apps don't see private or shunned artifacts; Stone's own reads do." unless failed
 File.write("#{WORK}/post.md", "# Post\n\nA [link](https://example.com) and **bold** text.\n")
 failed = true unless Process.run(app_sql, ["markdown", repo, "#{WORK}/post.md", "200"], output: STDOUT, error: STDERR).success?
 run!(app_sql, ["stress", repo, "5"])

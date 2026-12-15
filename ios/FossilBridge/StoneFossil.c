@@ -888,6 +888,78 @@ static int query_buf_append_base64(char **b, size_t *l, size_t *c, const unsigne
 }
 static void shell_content(sqlite3_context *ctx, int argc, sqlite3_value **argv);
 
+/* What an app may not read: private artifacts (forum posts awaiting
+ * moderation, private branches) and shunned ones (stone a5a1b65c55, for
+ * social-badge, Dec 15). Each Fossil table keyed by an artifact is shadowed
+ * by a temporary view of the same name without those rows. A name SQLite
+ * looks up in temp first, so the app's SQL reads the view unchanged. */
+static const char *const app_hidden_tables[][2] = {
+    {"blob", "rid"}, {"delta", "rid"}, {"event", "objid"}, {"forumpost", "fpid"},
+    {"mlink", "mid"}, {"plink", "cid"}, {"leaf", "rid"}, {"tagxref", "rid"},
+    {"backlink", "srcid"}, {"attachment", "attachid"}, {"ticketchng", "tkt_rid"},
+    {"cherrypick", "childid"}, {"unclustered", "rid"}, {"unsent", "rid"},
+    {"phantom", "rid"}, {"orphan", "rid"},
+};
+#define APP_HIDDEN_COUNT (sizeof app_hidden_tables / sizeof app_hidden_tables[0])
+
+static int app_view_name(const char *name) {
+    for (size_t i = 0; i < APP_HIDDEN_COUNT; i++)
+        if (strcmp(name, app_hidden_tables[i][0]) == 0) return 1;
+    return 0;
+}
+
+/* After setup an app's SQL may read, and nothing else: a real table that a
+ * view shadows only through that view (main.blob is refused), private and
+ * shun never, and no temp object made or dropped, so a view can't be taken
+ * away. A refusal fails the query with SQLite's "not authorized" or
+ * "access to ... is prohibited", never fewer rows. */
+static int app_authorize(void *unused, int action, const char *a, const char *b,
+                         const char *db, const char *view) {
+    (void)unused;
+    switch (action) {
+    case SQLITE_READ:
+        if (db == NULL || strcmp(db, "main") != 0 || a == NULL) return SQLITE_OK;
+        if (strcmp(a, "private") != 0 && strcmp(a, "shun") != 0 && !app_view_name(a)) return SQLITE_OK;
+        /* A table named but no column read (count(*), EXISTS): SQLite asks
+         * with column "" and no view, even inside a view, so this must pass.
+         * It gives a row count, never a value. */
+        if (b != NULL && b[0] == '\0') return SQLITE_OK;
+        /* Only from Stone's views, which an app can neither make nor drop. */
+        return view != NULL && app_view_name(view) ? SQLITE_OK : SQLITE_DENY;
+    case SQLITE_SELECT:
+    case SQLITE_FUNCTION:
+    case SQLITE_RECURSIVE:
+    case SQLITE_PRAGMA:
+    case SQLITE_TRANSACTION:
+    case SQLITE_SAVEPOINT:
+        return SQLITE_OK;
+    default:
+        return SQLITE_DENY;
+    }
+}
+
+/* Makes the views, then sets the authorizer; -1 if a view can't be made, so
+ * an app never reads a repository unfiltered. A table this repository
+ * doesn't have (forumpost before its first post) gets no view. */
+static int app_hide(sqlite3 *db) {
+    for (size_t i = 0; i < APP_HIDDEN_COUNT; i++) {
+        char *sql = sqlite3_mprintf(
+            "CREATE TEMP VIEW IF NOT EXISTS \"%w\" AS SELECT * FROM main.\"%w\" WHERE \"%w\" NOT IN "
+            "(SELECT rid FROM main.private UNION SELECT rid FROM main.blob WHERE uuid IN (SELECT uuid FROM main.shun))",
+            app_hidden_tables[i][0], app_hidden_tables[i][0], app_hidden_tables[i][1]);
+        sqlite3_stmt *exists = NULL;
+        int have = sqlite3_prepare_v2(db, "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?1",
+                                      -1, &exists, NULL) == SQLITE_OK &&
+                   sqlite3_bind_text(exists, 1, app_hidden_tables[i][0], -1, SQLITE_STATIC) == SQLITE_OK &&
+                   sqlite3_step(exists) == SQLITE_ROW;
+        sqlite3_finalize(exists);
+        int rc = sql == NULL ? SQLITE_NOMEM : have ? sqlite3_exec(db, sql, NULL, NULL, NULL) : SQLITE_OK;
+        sqlite3_free(sql);
+        if (rc != SQLITE_OK) return -1;
+    }
+    return sqlite3_set_authorizer(db, app_authorize, NULL) == SQLITE_OK ? 0 : -1;
+}
+
 /* Every read-only open of a repository: no write lock of its own, and a
  * bounded wait for one the embedded Fossil engine or an in-flight sync is
  * holding. For an app (app=1) also this file alone (no ATTACH) and Fossil's
@@ -905,6 +977,10 @@ static sqlite3 *read_open(const char *repo_path, int app) {
     if (app) {
         sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, 0);
         sqlite3_create_function(db, "content", 1, SQLITE_UTF8, NULL, shell_content, NULL, NULL);
+        if (app_hide(db) != 0) {
+            sqlite3_close(db);
+            return NULL;
+        }
     }
     return db;
 }
