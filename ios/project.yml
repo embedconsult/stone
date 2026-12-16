@@ -98,6 +98,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.beagleboard.stone.StoneTests
+        HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/FossilBridge
         TARGETED_DEVICE_FAMILY: "1"
         DEVELOPMENT_TEAM: BWWLLRK896
         CODE_SIGN_STYLE: Automatic

@@ -723,6 +723,9 @@
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = BWWLLRK896;
 				GENERATE_INFOPLIST_FILE = YES;
+				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)/FossilBridge",
+				);
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				PRODUCT_BUNDLE_IDENTIFIER = "org.beagleboard.stone.StoneTests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -740,6 +743,9 @@
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = BWWLLRK896;
 				GENERATE_INFOPLIST_FILE = YES;
+				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)/FossilBridge",
+				);
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				PRODUCT_BUNDLE_IDENTIFIER = "org.beagleboard.stone.StoneTests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
