@@ -1,16 +1,7 @@
 import Foundation
 
 /// Writes a reply into the repo's local clone as an ordinary Fossil artifact,
-/// so it works offline and the next sync pushes it like anything else.
-///
-/// Fossil has no command-line verb for posting to the forum, so the artifact
-/// is composed here (ConversationArtifact, per Fossil's file format) and
-/// stored with two stock commands: `fossil bundle append` wraps the file into
-/// a bundle, and `fossil bundle import --publish` stores it, crosslinks it
-/// into the forum/ticket tables, and makes it public so sync sends it.
-/// `--force` is needed only because a bundle built by `append` carries no
-/// project code to match. Ticket replies go the same way, so both kinds of
-/// reply share one path and one failure mode.
+/// so it works offline and the next sync can push it and confirm receipt.
 enum ConversationWriter {
     enum WriteError: LocalizedError {
         case emptyBody
@@ -27,9 +18,10 @@ enum ConversationWriter {
     /// Replies in `conversation`. For a thread, the reply answers `target`
     /// (or, with no target, the latest post). A ticket has no reply-to link,
     /// so replying to an earlier comment quotes its first line instead.
+    @discardableResult
     static func reply(in conversation: ConversationID, to target: ConversationPost?,
                       latest: ConversationPost, login: String, body: String,
-                      fossilPath: String) async throws {
+                      fossilPath: String) async throws -> String {
         let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw WriteError.emptyBody }
         let artifact: String
@@ -44,23 +36,73 @@ enum ConversationWriter {
             }
             artifact = ConversationArtifact.ticketComment(ticket: conversation.key, user: login, comment: comment)
         }
-        try await store(artifact, fossilPath: fossilPath)
+        return try await store(artifact, kind: conversation.kind, fossilPath: fossilPath)
     }
 
-    static func store(_ artifact: String, fossilPath: String) async throws {
+    static func store(_ artifact: String, kind: ConversationID.Kind, fossilPath: String) async throws -> String {
+        let hash: String
+        do {
+            hash = try PostArtifactWriter.write(artifact, kind: kind, fossilPath: fossilPath)
+        } catch PostArtifactWriter.WriteError.workingDirectory(let error),
+                PostArtifactWriter.WriteError.artifactFile(let error) {
+            throw error
+        } catch PostArtifactWriter.WriteError.append(let output) {
+            throw WriteError.fossil(output)
+        } catch PostArtifactWriter.WriteError.unknownOutcome(let output) {
+            throw WriteError.fossil(output ?? "the reply couldn't be found after import")
+        }
+        AppPosts.add(hash, URL(fileURLWithPath: fossilPath).lastPathComponent)
+        return hash
+    }
+}
+
+/// Imports a public artifact into the clone and returns its hash. Fossil
+/// has no command-line verb for posting to the forum, so the artifact is
+/// composed by the caller (ConversationArtifact, per Fossil's file format)
+/// and stored with two stock commands: `fossil bundle append` wraps it into
+/// a bundle, and `fossil bundle import --publish` stores it, crosslinks it
+/// into the forum/ticket tables, and makes it public so sync sends it.
+/// `--force` is needed only because a bundle built by `append` carries no
+/// project code to match. Stone's replies and apps' forum_post share this
+/// one path and one failure mode.
+enum PostArtifactWriter {
+    enum WriteError: Error {
+        case workingDirectory(Error)
+        case artifactFile(Error)
+        case append(String)
+        case unknownOutcome(String?)
+    }
+
+    static func write(_ artifact: String, kind: ConversationID.Kind, fossilPath: String) throws -> String {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("reply-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            .appendingPathComponent("post-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch { throw WriteError.workingDirectory(error) }
         defer { try? FileManager.default.removeItem(at: dir) }
-        let file = dir.appendingPathComponent("reply.txt")
-        let bundle = dir.appendingPathComponent("reply.bundle")
-        try Data(artifact.utf8).write(to: file)
+        let file = dir.appendingPathComponent("post.txt")
+        let bundle = dir.appendingPathComponent("post.bundle")
+        do {
+            try Data(artifact.utf8).write(to: file)
+        } catch { throw WriteError.artifactFile(error) }
 
         let engine = FossilEngine.shared
-        let append = await engine.run(["bundle", "append", bundle.path, file.path, "-R", fossilPath])
-        guard append.succeeded else { throw WriteError.fossil(append.output) }
-        let imported = await engine.run(["bundle", "import", bundle.path, "-R", fossilPath, "--publish", "--force"])
-        guard imported.succeeded else { throw WriteError.fossil(imported.output) }
+        // Check both artifact hash formats Fossil supports.
+        let names = [engine.runNow(["sha3sum", file.path]), engine.runNow(["sha1sum", file.path])]
+            .compactMap { $0.succeeded ? $0.output.split(separator: " ").first.map(String.init) : nil }
+        let append = engine.runNow(["bundle", "append", bundle.path, file.path, "-R", fossilPath])
+        guard append.succeeded else { throw WriteError.append(append.output) }
+        let imported = engine.runNow(["bundle", "import", bundle.path, "-R", fossilPath, "--publish", "--force"])
+        // Import can commit even if the command reports a failure. For forum
+        // posts, verify that Fossil also crosslinked the artifact as a post.
+        let source = kind == .thread ? "forumpost f JOIN blob b ON b.rid=f.fpid" : "blob b"
+        let hashes = names.map(FossilQuery.quote).joined(separator: ",")
+        let found = names.isEmpty ? [] : FossilQuery.rows(fossilPath,
+            "SELECT b.uuid FROM \(source) WHERE b.size >= 0 AND b.uuid IN (\(hashes))")
+        guard let hash = found.first?.first else {
+            throw WriteError.unknownOutcome(imported.succeeded ? nil : imported.output)
+        }
+        return hash
     }
 }
 
