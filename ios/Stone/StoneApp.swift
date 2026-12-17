@@ -17,9 +17,11 @@ struct StoneApp: App {
     /// drives navigation (RepoListView's row taps) -- ticket 1a55c5d8b8.
     @State private var path = NavigationPath()
     @ObservedObject private var deepLinkRouter = DeepLinkRouter.shared
+    @ObservedObject private var openApp = OpenApp.shared
     @Environment(\.openURL) private var openURL
 
     init() {
+        AppScreenLog.reportPreviousExit()
         // Fossil's user, trust store and home, before anything can sync:
         // a background task can launch Stone with no screen, so setting
         // them when the first screen appeared left those syncs without a
@@ -44,6 +46,12 @@ struct StoneApp: App {
                 RepoListView()
             }
             .environmentObject(store)
+            // The open app's screen hangs here, at the root, so nothing the
+            // screens below redraw can take it away (OpenApp).
+            .fullScreenCover(item: $openApp.app) { app in
+                PluginView(app: app)
+                    .environmentObject(store)
+            }
             // An overlay, not a ZStack sibling: it can never change the
             // layout underneath, so the keyboard still lifts the reply box.
             .overlay { BuildIdentityOverlay() }
@@ -80,9 +88,11 @@ struct StoneApp: App {
         .onChange(of: scenePhase, initial: true) { _, phase in
             switch phase {
             case .active:
+                AppScreenLog.setForeground(true)
                 HangLog.shared.setWatching(true)
                 ForegroundSync.shared.start(store: store)
             case .background:
+                AppScreenLog.setForeground(false)
                 HangLog.shared.setWatching(false)
                 ForegroundSync.shared.stop()
                 BackgroundSyncScheduler.scheduleAll()

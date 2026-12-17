@@ -17,6 +17,8 @@ struct PluginView: View {
     @StateObject private var chrome = AppChrome()
     /// Close the app once its menu has gone away.
     @State private var closing = false
+    @State private var closeTapped = false
+    @State private var openedAt = ContinuousClock().now
     @Environment(\.dismiss) private var dismiss
 
     // An app that opts in with <meta name="stone-full-screen" content="yes">
@@ -35,7 +37,7 @@ struct PluginView: View {
                     .overlay { WaitingNotice(handler: handler, title: app.title) }
                     .safeAreaInset(edge: .top, spacing: 0) {
                         if !chrome.fullScreen {
-                            AppBar(title: app.title, menu: { chrome.menuShown = true }, close: { dismiss() })
+                            AppBar(title: app.title, menu: { chrome.menuShown = true }, close: { close() })
                         }
                     }
                     .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -47,21 +49,25 @@ struct PluginView: View {
                 } description: {
                     Text(problem)
                 } actions: {
-                    Button("Close") { dismiss() }
+                    Button("Close") { close() }
                 }
             } else {
                 ProgressView()
                     .overlay(alignment: .topTrailing) {
-                        Button("Close") { dismiss() }.padding()
+                        Button("Close") { close() }.padding()
                     }
             }
         }
         .sheet(isPresented: $chrome.menuShown, onDismiss: {
-            if closing { dismiss() }
+            if closing { close() }
         }) {
             AppMenu(title: app.title,
                     reload: { chrome.menuShown = false; chrome.webView?.reload() },
-                    close: { closing = true; chrome.menuShown = false })
+                    close: {
+                        closeTapped = true
+                        closing = true
+                        chrome.menuShown = false
+                    })
         }
         // An app's forum_post is recorded on the phone; sync sends it, and
         // the repository's sync status shows any refusal (ocx_host_v1).
@@ -77,10 +83,23 @@ struct PluginView: View {
                   let repo = store.repos.first(where: { store.fileURL(for: $0).path == path }) else { return }
             store.syncAfterAppPost(repo)
         }
+        .onAppear {
+            closeTapped = false
+            openedAt = ContinuousClock().now
+            AppScreenLog.opened(app.name)
+        }
         .task {
-            if let module = PluginHost.module(app) {
+            HangLog.doing("open \(app.name)")
+            let clock = ContinuousClock()
+            let start = clock.now
+            let module = PluginHost.module(app)
+            let elapsed = start.duration(to: clock.now).components
+            let milliseconds = elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000
+            if let module {
+                HangLog.doing("\(app.name) module checked in \(milliseconds) ms")
                 handler = PluginSchemeHandler(module: module, context: PluginHost.context(app, store))
             } else {
+                HangLog.doing("\(app.name) module failed its check in \(milliseconds) ms")
                 problem = "\(app.name)'s module doesn't match its release.txt."
             }
         }
@@ -94,9 +113,31 @@ struct PluginView: View {
             await ChatCache.shared.appOpened(repo, code: home.code)
         }
         .onDisappear {
+            AppScreenLog.closed()
+            if closeTapped {
+                HangLog.doing("\(app.name) closed by Close")
+            } else {
+                let elapsed = openedAt.duration(to: ContinuousClock().now).components
+                let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+                let time = String(format: "%.3f", seconds)
+                let moduleState: String
+                if handler != nil {
+                    moduleState = "module loaded"
+                } else if problem != nil {
+                    moduleState = "module failed"
+                } else {
+                    moduleState = "module still loading"
+                }
+                HangLog.fault("\(app.name)'s screen closed without a Close tap, \(time) s after it opened, \(moduleState).")
+            }
             if let watching { ChatCache.shared.appClosed(watching) }
             watching = nil
         }
+    }
+
+    @MainActor private func close() {
+        closeTapped = true
+        dismiss()
     }
 }
 
@@ -118,6 +159,8 @@ struct AppsView: View {
         }
         .navigationTitle("Apps")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { HangLog.doing("Apps list shown") }
+        .onDisappear { HangLog.doing("Apps list left") }
     }
 }
 
@@ -125,8 +168,6 @@ private struct AppRow: View {
     let app: PluginHost.App
     let repoHere: Bool
     @AppStorage private var on: Bool
-    @State private var open = false
-    @EnvironmentObject private var store: RepoStore
 
     init(app: PluginHost.App, repoHere: Bool) {
         self.app = app
@@ -147,17 +188,25 @@ private struct AppRow: View {
             }
             if on {
                 Button {
-                    open = true
+                    OpenApp.shared.app = app
                 } label: {
                     Label("Open \(app.title)", systemImage: "puzzlepiece")
                 }
             }
         }
-        .fullScreenCover(isPresented: $open) {
-            PluginView(app: app)
-                .environmentObject(store)
-        }
     }
+}
+
+/// The app on screen, presented from the window's root (StoneApp), never
+/// from its row in the Apps list. A cover hung from a List row inside a
+/// pushed screen went away whenever a store change redrew that list, and an
+/// app's first open makes such changes (its sync, its repository's
+/// unversioned files switched on, its chat feed): Jason's apps closed back
+/// to the Apps list on the first open and stayed open on the second
+/// (ocx-console 700231591a, stone 1c00d72cb5).
+final class OpenApp: ObservableObject {
+    static let shared = OpenApp()
+    @Published var app: PluginHost.App?
 }
 
 /// The app's menu, from window.stone.menu() or the right-edge swipe. It

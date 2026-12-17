@@ -170,3 +170,49 @@ final class HangLog: @unchecked Sendable {
         try? kept.write(to: fileURL, atomically: true, encoding: .utf8)
     }
 }
+
+/// Remembers the open screen in memory while Stone is in the background.
+/// Only a screen open in the foreground leaves a marker for the next launch.
+enum AppScreenLog {
+    private static let key = "foregroundAppScreen"
+    @MainActor private static var openScreen: [String: Any]?
+    @MainActor private static var inForeground = false
+
+    @MainActor static func opened(_ name: String) {
+        openScreen = ["name": name, "openedAt": Date()]
+        updateMarker()
+    }
+
+    @MainActor static func closed() {
+        openScreen = nil
+        updateMarker()
+    }
+
+    @MainActor static func setForeground(_ foreground: Bool) {
+        inForeground = foreground
+        updateMarker()
+    }
+
+    @MainActor private static func updateMarker() {
+        if inForeground, let openScreen {
+            UserDefaults.standard.set(openScreen, forKey: key)
+        } else {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    static func reportPreviousExit() {
+        let defaults = UserDefaults.standard
+        if let fault = previousExitFault(defaults.dictionary(forKey: key)) {
+            HangLog.fault(fault)
+        }
+        defaults.removeObject(forKey: key)
+    }
+
+    static func previousExitFault(_ marker: [String: Any]?) -> String? {
+        guard let name = marker?["name"] as? String, !name.isEmpty,
+              let openedAt = marker?["openedAt"] as? Date else { return nil }
+        return "Stone ended while \(name) was open and Stone was in front (opened at \(openedAt.formatted(date: .abbreviated, time: .standard))). "
+            + "If Stone quit by itself, iOS keeps a report under Settings > Privacy & Security > Analytics & Improvements > Analytics Data."
+    }
+}
