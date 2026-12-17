@@ -305,10 +305,21 @@ struct SyncResultView: View {
         NavigationStack {
             List {
                 Section {
-                    Label {
-                        Text(record.status.line(readOnly: record.readOnly))
-                    } icon: {
-                        SyncStatusIcon(status: record.status, readOnly: record.readOnly)
+                    if record.remotes.count > 1 {
+                        ForEach(record.remotes, id: \.name) { remote in
+                            let readOnly = record.readOnly && remote.name == record.remotes[0].name
+                            Label {
+                                Text("\(remote.name): \(remote.status.line(readOnly: readOnly))")
+                            } icon: {
+                                SyncStatusIcon(status: remote.status, readOnly: readOnly)
+                            }
+                        }
+                    } else {
+                        Label {
+                            Text(record.status.line(readOnly: record.readOnly))
+                        } icon: {
+                            SyncStatusIcon(status: record.status, readOnly: record.readOnly)
+                        }
                     }
                     LabeledContent("Started by", value: record.trigger.rawValue)
                     LabeledContent("Finished") {
@@ -337,8 +348,12 @@ struct SyncResultView: View {
 
     private var copyText: String {
         let finished = record.finishedAt.formatted(date: .abbreviated, time: .standard)
+        let remotes = record.remotes.count > 1 ? record.remotes.map { remote in
+            let readOnly = record.readOnly && remote.name == record.remotes[0].name
+            return "\n\(remote.name): \(remote.status.line(readOnly: readOnly))"
+        }.joined() : ""
         return """
-        \(repoName): \(record.status.line(readOnly: record.readOnly))
+        \(repoName): \(record.status.line(readOnly: record.readOnly))\(remotes)
         Started by: \(record.trigger.rawValue)
         Finished: \(finished)
 

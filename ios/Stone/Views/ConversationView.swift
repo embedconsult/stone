@@ -342,8 +342,8 @@ struct ConversationView: View {
         guard repo.remoteURL != nil, !syncing, !store.isSyncingAll else { return }
         syncing = true
         defer { syncing = false }
-        guard let output = try? await store.sync(repo, trigger: .conversation) else { return }
-        let received = RepoStore.parseArtifactCounts(output)?.received ?? 0
+        guard (try? await store.sync(repo, trigger: .conversation)) != nil else { return }
+        let received = store.lastSyncReceivedCounts[repo.id] ?? 0
         if received > 0 {
             await BackgroundSyncScheduler.scanAndNotify(store: store, receivedCounts: [repo.id: received])
             await reload()
@@ -451,16 +451,11 @@ struct ConversationView: View {
                 if confirmed {
                     sendStatus = "Sent"
                 } else {
-                    let reason: String
-                    switch store.syncRecords[repo.id]?.status {
-                    case .authFailed(let text)?, .failure(let text)?, .localFailure(let text)?:
-                        reason = text
-                    default:
-                        reason = "Stone couldn't confirm receipt after this sync."
-                    }
+                    let status = store.syncRecords[repo.id]?.remotes.first?.status
+                    let reason = status?.failureReason ?? "Stone couldn't confirm receipt after this sync."
                     sendStatus = "Saved on this phone; the server doesn't have it yet: \(reason)"
                 }
-                let received = RepoStore.parseArtifactCounts(output)?.received ?? 0
+                let received = store.lastSyncReceivedCounts[repo.id] ?? 0
                 await BackgroundSyncScheduler.scanAndNotify(store: store, receivedCounts: [repo.id: received])
                 await reload()
                 if confirmed {
@@ -473,16 +468,13 @@ struct ConversationView: View {
         } catch {
             // A failed sync's error is its whole log; say the one thing
             // that matters.
-            var reason = "couldn't reach the server"
-            if case .fossil(let log)? = error as? RepoStore.StoreError {
-                reason = RepoStore.detectLocalSQLiteFailure(log) ?? RepoStore.detectAuthFailure(log)
-                    ?? RepoStore.detectConnectionFailure(log) ?? reason
-            } else {
-                reason = error.localizedDescription
-            }
-            sendStatus = "Saved on this phone; it will go out with the next sync. (\(reason))"
             if case .offline? = error as? RepoStore.StoreError {
                 sendStatus = "Offline. Saved on this phone; it goes out when the network returns."
+            } else {
+                let status = store.syncRecords[repo.id]?.remotes.first?.status
+                let reason = (status?.failureReason ?? error.localizedDescription)
+                    .split(whereSeparator: \.isNewline).first.map(String.init) ?? "couldn't reach the server"
+                sendStatus = "Saved on this phone; it will go out with the next sync. (\(reason))"
             }
         }
     }

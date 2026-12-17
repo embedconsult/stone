@@ -22,6 +22,13 @@ enum RepoSyncStatus: Equatable {
     /// server never saw. See RepoStore.detectLocalSQLiteFailure.
     case localFailure(String)
     case failure(String)
+
+    var failureReason: String? {
+        switch self {
+        case .success: return nil
+        case .authFailed(let reason), .localFailure(let reason), .failure(let reason): return reason
+        }
+    }
 }
 
 /// What started a sync, shown with its results.
@@ -39,6 +46,11 @@ enum SyncTrigger: String, Equatable {
     case appPost = "an app's post"
 }
 
+struct RepoRemoteSyncResult: Equatable {
+    let name: String
+    var status: RepoSyncStatus
+}
+
 /// A repository's most recent finished sync, whatever started it: Sync All,
 /// the repo screen's Sync, the Automatic Sync timer, a server's wake
 /// (RemoteWake) or a background task. Shown by the repo's status icon, and
@@ -49,6 +61,8 @@ struct RepoSyncRecord: Equatable {
     let finishedAt: Date
     /// Fossil's output for that sync, with Stone's phase timings appended.
     let log: String
+    /// The main remote's result, followed by the extra remotes' results.
+    let remotes: [RepoRemoteSyncResult]
     /// The repo was read-only for this login (Repo.readOnly): it pulled.
     var readOnly = false
 }
@@ -92,9 +106,9 @@ final class RepoStore: ObservableObject {
     /// `BackgroundSyncScheduler.runOnce`, both of which call `syncAll()`
     /// immediately before reading it) to skip the maintainer-request scan
     /// for repos that couldn't possibly have anything new this round
-    /// (ticket d4d02c604f). A single-repo sync (`RepoWebView.runSync`) does
-    /// NOT use this property -- it builds its own one-entry
-    /// `[repo.id: received]` map instead, so an unrelated repo's tally from
+    /// (ticket d4d02c604f). A single-repo sync (`RepoWebView.runSync`) takes
+    /// its own count from the tally and builds a one-entry
+    /// `[repo.id: received]` map, so an unrelated repo's tally from
     /// some earlier `syncAll()` can never leak into that decision.
     @Published private(set) var lastSyncReceivedCounts: [UUID: Int] = [:]
 
@@ -296,20 +310,26 @@ final class RepoStore: ObservableObject {
                 Task { _ = try? await self.sync(repo, trigger: .appPost) }
             }
         }
+        // Only posts recorded before this sync began can have gone with it.
+        let pending = AppPosts.pending(repo.fileName)
+        let result: SyncRun
         do {
-            // Only posts recorded before this sync began can have gone with it.
-            let pending = AppPosts.pending(repo.fileName)
-            let output = try await runSync(repo, trigger: trigger)
-            let status = Self.status(forOutput: output)
-            record(status, trigger: trigger, log: output, for: repo.id)
-            if case .success = status { await confirmAppPosts(repo, pending, trigger: trigger, log: output) }
-            return output
+            result = try await runSync(repo, trigger: trigger)
         } catch {
             var log = error.localizedDescription
             if case .fossil(let message)? = error as? StoreError { log = message }
-            record(Self.status(for: error), trigger: trigger, log: log, for: repo.id)
+            let main = RepoRemoteSyncResult(name: "Main remote", status: Self.status(for: error))
+            record([main], trigger: trigger, log: log, for: repo.id)
             throw error
         }
+        var remotes = result.remotes
+        if case .success = remotes[0].status, let confirmation = await confirmAppPosts(repo, pending) {
+            remotes[0].status = confirmation
+        }
+        record(remotes, trigger: trigger, log: result.log, for: repo.id, listFailure: result.listFailure)
+        if let error = result.mainError { throw error }
+        // Callers use this output to report what happened at the main remote.
+        return result.mainLog
     }
 
     /// Sends an app's new post (ocx_host_v1 forum_post): syncs now, or, if
@@ -334,10 +354,10 @@ final class RepoStore: ObservableObject {
     /// failed, by design: it is only on this phone until someone acts.
     /// Checked only after a sync that succeeded, so a more specific failure
     /// (a refused login, a local fault) is never overwritten.
-    func confirmAppPosts(_ repo: Repo, _ pending: [String], trigger: SyncTrigger, log: String) async {
+    private func confirmAppPosts(_ repo: Repo, _ pending: [String]) async -> RepoSyncStatus? {
         let key = repo.fileName
         guard !pending.isEmpty, let remote = repo.remoteURL, !remote.isEmpty,
-              let session = RemoteSession(remoteURL: remote, password: CredentialStore.password(for: repo.id)) else { return }
+              let session = RemoteSession(remoteURL: remote, password: CredentialStore.password(for: repo.id)) else { return nil }
         var missing: [String] = []
         for hash in pending {
             do {
@@ -345,11 +365,10 @@ final class RepoStore: ObservableObject {
             } catch {
                 let why = "Stone couldn't check that the server has the post written on this phone (\(hash.prefix(10))): \(error.localizedDescription)"
                 logOnce("confirm \(repo.name)", "\(repo.name): \(why)")
-                record(.failure(why), trigger: trigger, log: log, for: repo.id)
-                return
+                return .failure(why)
             }
         }
-        guard !missing.isEmpty else { return }
+        guard !missing.isEmpty else { return nil }
         let posts = missing.map { String($0.prefix(10)) }.joined(separator: ", ")
         let status: RepoSyncStatus
         if await session.canCheckIn() == false {
@@ -364,7 +383,7 @@ final class RepoStore: ObservableObject {
         default: text = ""
         }
         logOnce("unconfirmed \(repo.name) \(posts)", "\(repo.name): \(text)")
-        record(status, trigger: trigger, log: log, for: repo.id)
+        return status
     }
     /// A fault that repeats on every sync is written to the Hang Log once a
     /// launch, so a stuck post doesn't use up the log's app-fault budget.
@@ -378,11 +397,23 @@ final class RepoStore: ObservableObject {
     /// /chat-poll waits wake on it (PluginSchemeHandler).
     static let syncFinished = Notification.Name("StoneRepoSyncFinished")
 
-    private func record(_ status: RepoSyncStatus, trigger: SyncTrigger, log: String, for id: UUID) {
+    private func record(_ remotes: [RepoRemoteSyncResult], trigger: SyncTrigger, log: String, for id: UUID,
+                        listFailure: String? = nil) {
         let readOnly = repos.first(where: { $0.id == id })?.readOnly == true
+        let status = Self.overallSyncStatus(main: remotes[0], extras: remotes.dropFirst(), listFailure: listFailure)
         syncRecords[id] = RepoSyncRecord(status: status, trigger: trigger, finishedAt: Date(), log: log,
-                                         readOnly: readOnly)
+                                         remotes: remotes, readOnly: readOnly)
         NotificationCenter.default.post(name: Self.syncFinished, object: nil)
+    }
+
+    nonisolated static func overallSyncStatus(main: RepoRemoteSyncResult, extras: ArraySlice<RepoRemoteSyncResult>,
+                                             listFailure: String? = nil) -> RepoSyncStatus {
+        guard case .success = main.status else { return main.status }
+        if let listFailure { return .failure(listFailure) }
+        let failures = extras.compactMap { remote in
+            remote.status.failureReason.map { "Remote \(remote.name): \($0)" }
+        }
+        return failures.isEmpty ? main.status : .failure(failures.joined(separator: "\n"))
     }
 
     /// The bridge's line when it ended a sync because no data came for its
@@ -431,7 +462,15 @@ final class RepoStore: ObservableObject {
         return .failure(error.localizedDescription)
     }
 
-    private func runSync(_ repo: Repo, trigger: SyncTrigger) async throws -> String {
+    private struct SyncRun {
+        let mainLog: String
+        let log: String
+        let mainError: StoreError?
+        let remotes: [RepoRemoteSyncResult]
+        let listFailure: String?
+    }
+
+    private func runSync(_ repo: Repo, trigger: SyncTrigger) async throws -> SyncRun {
         guard let remote = repo.remoteURL, !remote.isEmpty else {
             throw StoreError.noRemote
         }
@@ -488,7 +527,11 @@ final class RepoStore: ObservableObject {
             HangLog.doing("\(verb) \(repo.name) done")
             Self.logStall("\(verb) \(repo.name)", result)
             syncSeconds += Date().timeIntervalSince(syncStartedAt)
-        } else if result.succeeded, Self.isConfigPullDue(lastPullAt: repo.lastTicketConfigPullAt) {
+        }
+
+        let commandSucceeded = result.succeeded && Self.detectConnectionFailure(result.output) == nil
+        let mainSucceeded = commandSucceeded && Self.status(forOutput: result.output).failureReason == nil
+        if mainSucceeded, ticketConfigPullSeconds == nil, Self.isConfigPullDue(lastPullAt: repo.lastTicketConfigPullAt) {
             // Not broken, but ticket config also carries report/edit setup
             // that can legitimately drift without ever producing a sync
             // error -- refresh it at most once a day so that isn't silently
@@ -499,17 +542,7 @@ final class RepoStore: ObservableObject {
             recordTicketConfigPull(for: repo.id)
         }
 
-        guard result.succeeded, Self.detectConnectionFailure(result.output) == nil else {
-            lastSyncLog = Self.appendPhaseTimings(
-                to: result.output,
-                ticketConfigPullSeconds: ticketConfigPullSeconds,
-                syncSeconds: syncSeconds,
-                skinPullSeconds: nil
-            )
-            throw StoreError.fossil(lastSyncLog)
-        }
-
-        if Self.isConfigPullDue(lastPullAt: repo.lastSkinPullAt) {
+        if mainSucceeded, Self.isConfigPullDue(lastPullAt: repo.lastSkinPullAt) {
             let pullStartedAt = Date()
             await pullSkinConfig(authURL: authURL, path: path)
             skinPullSeconds = Date().timeIntervalSince(pullStartedAt)
@@ -522,10 +555,11 @@ final class RepoStore: ObservableObject {
             syncSeconds: syncSeconds,
             skinPullSeconds: skinPullSeconds
         )
-        if self.repos.first(where: { $0.id == repo.id })?.uvSync == true {
+        if mainSucceeded, self.repos.first(where: { $0.id == repo.id })?.uvSync == true {
             annotated += "\n\n" + (await syncUnversioned(repo, authURL: authURL, path: path))
         }
-        if verb == "pull" {
+        var mainError: StoreError? = commandSucceeded ? nil : .fossil(annotated)
+        if commandSucceeded, verb == "pull" {
             // Read-only here: anything made on this phone can't go, and
             // that's a failure, never hidden behind the pull's success.
             let waiting = Set(held).union(self.repos.first(where: { $0.id == repo.id })?.unsendable ?? [])
@@ -533,14 +567,207 @@ final class RepoStore: ObservableObject {
             let posts = AppPosts.pending(repo.fileName).count
             if !waiting.isEmpty || posts > 0 {
                 let what = waiting.isEmpty ? "\(posts) pending post(s)" : "\(waiting.count) thing(s)"
-                lastSyncLog = annotated
-                throw StoreError.fossil("\(what) made on this phone can't be sent: this login may only read \(repo.name) here.\n\n" + annotated)
+                mainError = .fossil("\(what) made on this phone can't be sent: this login may only read \(repo.name) here.\n\n" + annotated)
+            } else {
+                annotated = "Read-only here: this login may only read \(repo.name), so Stone pulled it and sent nothing.\n\n" + annotated
             }
-            annotated = "Read-only here: this login may only read \(repo.name), so Stone pulled it and sent nothing.\n\n" + annotated
         }
-        lastSyncLog = annotated
-        lastSyncReceivedCounts[repo.id] = Self.parseArtifactCounts(result.output)?.received ?? 0
-        return annotated
+        var log = annotated
+        if case .fossil(let message)? = mainError { log = message }
+        let main = RepoRemoteSyncResult(name: "Main remote",
+                                        status: mainError.map { Self.status(for: $0) } ?? Self.status(forOutput: annotated))
+        var remotes = [main]
+        var received = commandSucceeded ? Self.parseArtifactCounts(result.output)?.received ?? 0 : 0
+        var listFailure: String?
+        if Self.detectLocalSQLiteFailure(result.output) == nil {
+            let extras = await syncExtraRemotes(at: path, verb: verb, mainURL: authURL, password: password, main: main)
+            log += extras.log
+            received += extras.received
+            remotes = extras.remotes
+            mainError = mainError ?? extras.mainError
+            listFailure = extras.listFailure
+        }
+        lastSyncLog = log
+        lastSyncReceivedCounts[repo.id] = received
+        return SyncRun(mainLog: annotated, log: log, mainError: mainError,
+                       remotes: remotes, listFailure: listFailure)
+    }
+
+    struct ExtraRemote: Equatable, Identifiable {
+        let name: String
+        let url: String
+        var id: String { name }
+    }
+
+    nonisolated static func parseExtraRemotes(_ output: String) -> [ExtraRemote] {
+        output.split(whereSeparator: \.isNewline).compactMap { line in
+            let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+            guard parts.count == 2, parts[0] != "default" else { return nil }
+            let url = parts[1].drop(while: \.isWhitespace)
+            guard !url.isEmpty else { return nil }
+            return ExtraRemote(name: String(parts[0]), url: String(url))
+        }
+    }
+
+    nonisolated static func remoteNameError(_ name: String) -> String? {
+        if name == "default" { return "The name default is reserved for the main remote." }
+        if name.isEmpty { return "Enter a remote name." }
+        if name.contains(where: \.isWhitespace) { return "A remote name can't contain spaces." }
+        // Fossil's remote delete uses a GLOB, so these names aren't literal.
+        if name.hasPrefix("-") || name.contains(where: { "*?[\0".contains($0) }) {
+            return "A remote name can't start with a dash or contain a wildcard or null character."
+        }
+        return nil
+    }
+
+    func extraRemotes(at path: String) async throws -> [ExtraRemote] {
+        let result = await engine.run(["remote", "list", "-R", path])
+        guard result.succeeded else { throw StoreError.fossil(result.output) }
+        return Self.parseExtraRemotes(result.output)
+    }
+
+    func addExtraRemote(name: String, url: String, at path: String) async throws {
+        if let why = Self.remoteNameError(name) { throw StoreError.remote(why) }
+        let url = Self.splitRemoteURL(url.trimmingCharacters(in: .whitespacesAndNewlines)).host
+        guard let address = try Self.extraRemoteURLComponents(url).string else {
+            throw StoreError.remote("Invalid repository URL.")
+        }
+        let result = await engine.run(["remote", "add", name, address, "-R", path])
+        guard result.succeeded else { throw StoreError.fossil(result.output) }
+    }
+
+    func deleteExtraRemote(name: String, at path: String) async throws {
+        if let why = Self.remoteNameError(name) { throw StoreError.remote(why) }
+        let result = await engine.run(["remote", "delete", name, "-R", path])
+        guard result.succeeded else { throw StoreError.fossil(result.output) }
+    }
+
+    private static func extraRemoteURLComponents(_ url: String) throws -> URLComponents {
+        guard var parts = URLComponents(string: url), let scheme = parts.scheme?.lowercased(),
+              scheme == "http" || scheme == "https", let host = parts.host, !host.isEmpty,
+              !url.contains("\0") else {
+            throw StoreError.remote("Enter an HTTP or HTTPS repository URL.")
+        }
+        parts.scheme = scheme
+        parts.user = nil
+        parts.password = nil
+        if parts.path.isEmpty { parts.path = "/" }
+        return parts
+    }
+
+    /// Keep each command's output, even when a later remote fails. Like
+    /// Fossil's second pass, revisit earlier writable remotes when a later
+    /// one brought in artifacts they haven't seen yet.
+    func syncExtraRemotes(at path: String, verb: String, mainURL: String, password: String?,
+                          main: RepoRemoteSyncResult) async
+        -> (log: String, received: Int, remotes: [RepoRemoteSyncResult], mainError: StoreError?, listFailure: String?) {
+        let remotes: [ExtraRemote]
+        do {
+            remotes = try await extraRemotes(at: path)
+        } catch {
+            let failure = "Couldn't list extra remotes: \(error.localizedDescription)"
+            return ("\n\n" + failure, 0, [main], nil, failure)
+        }
+
+        let username = Self.splitRemoteURL(mainURL).username
+        var log = ""
+        var received = 0
+        var results = [main]
+        var mainError: StoreError?
+
+        var completed: [(index: Int, url: String)] = []
+        var lastReceivingIndex: Int?
+        for remote in remotes {
+            let index = results.count
+            let heading = "Remote \(remote.name)"
+            let status: RepoSyncStatus
+            do {
+                var parts = try Self.extraRemoteURLComponents(remote.url)
+                if !username.isEmpty {
+                    guard username == "anonymous" || password?.isEmpty == false else {
+                        throw StoreError.remote("Enter the main remote's password to sync as \(username).")
+                    }
+                    parts.user = username
+                    parts.password = password ?? ""
+                }
+                guard let url = parts.string else { throw StoreError.remote("Invalid repository URL.") }
+                let result = await runRemoteSync(heading, url: url, verb: verb, path: path)
+                log += "\n\n\(heading)\n" + result.output
+                received += result.received
+                status = Self.extraRemoteStatus(forOutput: result.output, succeeded: result.succeeded)
+                if result.received > 0 { lastReceivingIndex = index }
+                if case .success = status { completed.append((index, url)) }
+            } catch {
+                let reason = error.localizedDescription
+                log += "\n\n\(heading)\n" + reason
+                status = .failure(reason)
+            }
+            results.append(.init(name: remote.name, status: status))
+        }
+        if let lastReceivingIndex {
+            if case .success = main.status {
+                let heading = "\(main.name) (second pass)"
+                let result = await runRemoteSync(heading, url: mainURL, verb: verb, path: path)
+                log += "\n\n\(heading)\n" + result.output
+                received += result.received
+                if result.succeeded, Self.detectConnectionFailure(result.output) == nil {
+                    results[0].status = Self.status(forOutput: result.output)
+                } else {
+                    let error = StoreError.fossil(result.output)
+                    results[0].status = Self.status(for: error)
+                    mainError = error
+                }
+            }
+            if verb == "sync" {
+                for remote in completed where remote.index < lastReceivingIndex {
+                    let heading = "Remote \(results[remote.index].name) (second pass)"
+                    let result = await runRemoteSync(heading, url: remote.url, verb: verb, path: path)
+                    log += "\n\n\(heading)\n" + result.output
+                    received += result.received
+                    results[remote.index].status = Self.extraRemoteStatus(forOutput: result.output, succeeded: result.succeeded)
+                }
+            }
+        }
+        return (log, received, results, mainError, nil)
+    }
+
+    private func runRemoteSync(_ heading: String, url: String, verb: String, path: String) async
+        -> (output: String, received: Int, succeeded: Bool) {
+        HangLog.doing("\(verb) \(heading)")
+        let result = await engine.run([verb, url, "--once", "-R", path])
+        HangLog.doing("\(verb) \(heading) done")
+        Self.logStall("\(verb) \(heading)", result)
+        let received = Self.parseArtifactCounts(result.output)?.received ?? 0
+        return (result.output, received, result.succeeded)
+    }
+
+    nonisolated static func extraRemoteStatus(forOutput output: String, succeeded: Bool) -> RepoSyncStatus {
+        if succeeded, syncErrorLine(output) == nil, let counts = parseArtifactCounts(output),
+           detectLocalSQLiteFailure(output) == nil, detectAuthFailure(output) == nil,
+           detectConnectionFailure(output) == nil {
+            return .success(sent: counts.sent, received: counts.received)
+        }
+        return .failure(extraRemoteFailure(output))
+    }
+
+    private nonisolated static func syncErrorLine(_ output: String) -> String? {
+        // Fossil's sync and pull commands can exit 0 after an xfer error.
+        output.split(whereSeparator: \.isNewline).map(String.init).first { line in
+            let lower = line.lowercased()
+            return lower.hasPrefix("error:") || lower.hasPrefix("ssl:")
+                || lower.hasPrefix("server did not reply") || lower.hasPrefix("server replies with html")
+                || lower.hasPrefix("unknown command: [") || lower.hasPrefix("server says: 401")
+        }
+    }
+
+    private nonisolated static func extraRemoteFailure(_ output: String) -> String {
+        if let reason = detectStall(output) ?? syncErrorLine(output) { return reason }
+        if let reason = output.split(whereSeparator: \.isNewline).map(String.init).first(where: {
+            detectLocalSQLiteFailure($0) != nil || detectAuthFailure($0) != nil
+        }) { return reason }
+        if let reason = detectConnectionFailure(output), output.contains(reason) { return reason }
+        let message = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return message.isEmpty ? "Fossil command failed." : message
     }
 
     /// The server's answer to a sync from a login without write, as opposed
@@ -843,12 +1070,14 @@ final class RepoStore: ObservableObject {
         case noRemote
         case passwordNeedsUsername
         case offline
+        case remote(String)
 
         var errorDescription: String? {
             switch self {
             case .fossil(let msg): return msg.isEmpty ? "Fossil command failed." : msg
             case .noRemote: return "This repository has no remote configured."
             case .offline: return "This phone is offline."
+            case .remote(let message): return message
             case .passwordNeedsUsername:
                 return "A password needs a username in the remote URL first — e.g. https://user@host/repo, not just https://host/repo."
             }

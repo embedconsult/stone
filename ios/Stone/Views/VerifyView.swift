@@ -1,3 +1,4 @@
+import Network
 import SwiftUI
 import UserNotifications
 import WebKit
@@ -319,6 +320,7 @@ struct VerifyView: View {
         session.auto.append(await longThreadKeepsUp())
         session.auto.append(await hangIsLogged())
         session.auto.append(await stalledSyncEnds())
+        session.auto.append(await extraRemoteSyncs())
         session.auto.append(await appSqlAnswers())
         session.auto.append(await appReadsPost())
         session.auto.append(failedFetchSaysWhy())
@@ -1007,6 +1009,107 @@ struct VerifyView: View {
         detail += RepoStore.detectStall(result.output) ?? ("no stall line; " + String(result.output.suffix(80)))
         outcome.detail = detail
         return outcome
+    }
+
+    private func extraRemoteSyncs() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "Extra remote syncs")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("verify-remotes-\(UUID())")
+        let source = dir.appendingPathComponent("source.fossil")
+        let clone = dir.appendingPathComponent("clone.fossil")
+        let wiki = dir.appendingPathComponent("wiki.txt")
+        let engine = FossilEngine.shared
+        defer { try? FileManager.default.removeItem(at: dir) }
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try "Extra remote verification.\n".write(to: wiki, atomically: true, encoding: .utf8)
+            for args in [["init", source.path, "--admin-user", "stone"],
+                         ["clone", source.absoluteString, clone.path],
+                         ["wiki", "create", "Extra Remote Verify", wiki.path, "-R", source.path, "--user", "stone"]] {
+                let result = await engine.run(args)
+                guard result.succeeded else { throw RepoStore.StoreError.fossil(result.output) }
+            }
+            let rows = try FossilQuery.read(source.path, "SELECT uuid, CAST(content(uuid) AS TEXT) FROM blob JOIN event ON rid=objid WHERE type='w'").get()
+            guard let artifact = rows.first, artifact.count == 2 else {
+                throw RepoStore.StoreError.remote("Couldn't read the test artifact.")
+            }
+            let hash = artifact[0]
+            let query = "SELECT uuid FROM blob WHERE uuid=" + FossilQuery.quote(hash)
+            let before = FossilQuery.rows(clone.path, query)
+            let defaultQuery = "SELECT value FROM config WHERE name='last-sync-url'"
+            let originalDefault = FossilQuery.rows(clone.path, defaultQuery)
+
+            // File sync spawns Fossil, and Stone's browser server shares the
+            // client's Fossil lock. Serve the source repo's artifact as an
+            // xfer response on an independent loopback listener instead.
+            let payload = "file \(hash) \(artifact[1].utf8.count)\n" + artifact[1]
+            let parameters = NWParameters.tcp
+            parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+            let listener = try NWListener(using: parameters)
+            defer { listener.cancel() }
+            let port = try await withCheckedThrowingContinuation { (ready: CheckedContinuation<NWEndpoint.Port, Error>) in
+                let queue = DispatchQueue(label: "stone.verify.remotes")
+                listener.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        listener.stateUpdateHandler = nil
+                        if let port = listener.port { ready.resume(returning: port) }
+                        else { ready.resume(throwing: FossilEngine.EngineError.serverFailed) }
+                    case .failed(let error), .waiting(let error):
+                        listener.stateUpdateHandler = nil
+                        ready.resume(throwing: error)
+                    default: break
+                    }
+                }
+                listener.newConnectionHandler = { connection in
+                    connection.start(queue: queue)
+                    Self.serveVerifyRemote(connection, payload: payload)
+                }
+                listener.start(queue: queue)
+            }
+
+            let base = "http://127.0.0.1:\(port.rawValue)"
+            let url = base + "/extra"
+            try await store.addExtraRemote(name: "verify", url: url, at: clone.path)
+            let listed = try await store.extraRemotes(at: clone.path)
+            let main = RepoRemoteSyncResult(name: "Main remote", status: .success(sent: 0, received: 0))
+            let result = await store.syncExtraRemotes(at: clone.path, verb: "pull", mainURL: base + "/main",
+                                                      password: nil, main: main)
+            let arrived = FossilQuery.rows(clone.path, query) == [[hash]]
+            let defaultKept = !originalDefault.isEmpty && FossilQuery.rows(clone.path, defaultQuery) == originalDefault
+            try await store.deleteExtraRemote(name: "verify", at: clone.path)
+            let remaining = try await store.extraRemotes(at: clone.path)
+            outcome.passed = listed == [.init(name: "verify", url: url)] && before.isEmpty && arrived && defaultKept
+                && remaining.isEmpty && result.received == 1 && result.listFailure == nil
+                && result.remotes.map(\.name) == [main.name, "verify"]
+                && result.remotes.allSatisfy({ $0.status.failureReason == nil })
+                && result.log.contains("Main remote (second pass)")
+            outcome.detail = outcome.passed == true ? "Added and removed the remote, transferred its artifact, and kept the default URL." : result.log
+        } catch {
+            outcome.passed = false
+            outcome.detail = error.localizedDescription
+        }
+        return outcome
+    }
+
+    private nonisolated static func serveVerifyRemote(_ connection: NWConnection, payload: String,
+                                                      request: Data = Data()) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, finished, error in
+            guard let data, error == nil else { connection.cancel(); return }
+            let request = request + data
+            if let end = request.range(of: Data("\r\n\r\n".utf8)) {
+                let header = String(decoding: request[..<end.lowerBound], as: UTF8.self)
+                let length = header.components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix("content-length:") }
+                    .flatMap { Int($0.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) }
+                if let length, request.count - end.upperBound >= length {
+                    let body = header.hasPrefix("POST /extra ") ? payload : "# No more artifacts\n"
+                    let reply = "HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/x-fossil-debug\r\nContent-Length: \(body.utf8.count)\r\n\r\n" + body
+                    connection.send(content: Data(reply.utf8), completion: .contentProcessed { _ in connection.cancel() })
+                    return
+                }
+            }
+            if finished || request.count >= 65536 { connection.cancel() }
+            else { Self.serveVerifyRemote(connection, payload: payload, request: request) }
+        }
     }
 
     /// Hand check 11's question, made automatic for every bundled app: its
