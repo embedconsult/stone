@@ -934,7 +934,7 @@ enum HostV1 {
         } catch PostArtifactWriter.WriteError.unknownOutcome {
             return error("unknown_outcome", "Stone can't tell whether the post was recorded; read the thread before trying again")
         } catch {
-            return error("failed", "Stone couldn't record the post")
+            return Self.error("failed", "Stone couldn't record the post")
         }
         AppPosts.add(hash, URL(fileURLWithPath: path).lastPathComponent)
         DispatchQueue.main.async { NotificationCenter.default.post(name: wrote, object: path) }
