@@ -923,36 +923,26 @@ enum HostV1 {
         default:
             return error("invalid", "forum_post takes exactly one of to or title")
         }
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("v1-post-\(UUID().uuidString)", isDirectory: true)
-        guard (try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)) != nil else {
-            return error("failed", "Stone couldn't make a working folder")
-        }
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let file = dir.appendingPathComponent("post.txt")
-        guard (try? Data(artifact.utf8).write(to: file)) != nil else { return error("failed", "Stone couldn't hold the post in a file") }
-        // The hash it will have, by either of Fossil's hash policies.
-        let engine = FossilEngine.shared
-        let names = [engine.runNow(["sha3sum", file.path]), engine.runNow(["sha1sum", file.path])]
-            .compactMap { $0.succeeded ? $0.output.split(separator: " ").first.map(String.init) : nil }
-            .filter(isHash)
-        let bundle = dir.appendingPathComponent("post.bundle")
-        let append = engine.runNow(["bundle", "append", bundle.path, file.path, "-R", place.path])
-        guard append.succeeded else { return error("failed", "Stone couldn't record the post") }
-        _ = engine.runNow(["bundle", "import", bundle.path, "-R", place.path, "--publish", "--force"])
-        let found = names.isEmpty ? [] : FossilQuery.rows(place.path,
-            "SELECT b.uuid FROM forumpost f JOIN blob b ON b.rid=f.fpid WHERE b.uuid IN (\(names.map(FossilQuery.quote).joined(separator: ",")))")
-        guard let hash = found.first?.first else {
-            // The import may have committed even if it reported a failure.
-            return error("unknown_outcome", "Stone can't tell whether the post was recorded; read the thread before trying again")
-        }
         let path = place.path
+        let hash: String
+        do {
+            hash = try PostArtifactWriter.write(artifact, kind: .thread, fossilPath: path)
+        } catch PostArtifactWriter.WriteError.workingDirectory {
+            return error("failed", "Stone couldn't make a working folder")
+        } catch PostArtifactWriter.WriteError.artifactFile {
+            return error("failed", "Stone couldn't hold the post in a file")
+        } catch PostArtifactWriter.WriteError.unknownOutcome {
+            return error("unknown_outcome", "Stone can't tell whether the post was recorded; read the thread before trying again")
+        } catch {
+            return error("failed", "Stone couldn't record the post")
+        }
         AppPosts.add(hash, URL(fileURLWithPath: path).lastPathComponent)
         DispatchQueue.main.async { NotificationCenter.default.post(name: wrote, object: path) }
         return ["hash": hash, "moderated": false, "received": false]
     }
 }
 
-/// App posts recorded on this phone that the server hasn't yet confirmed,
+/// Posts recorded on this phone that the server hasn't yet confirmed,
 /// by repository file name (stable across app updates, unlike the
 /// container path), kept across launches; RepoStore.confirmAppPosts
 /// checks them after each sync of that repository.

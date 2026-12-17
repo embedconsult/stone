@@ -1,6 +1,52 @@
 import XCTest
 @testable import Stone
 
+final class ConversationWriterTests: XCTestCase {
+    private var path = ""
+    private var fileName: String { URL(fileURLWithPath: path).lastPathComponent }
+
+    override func setUp() {
+        path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(UUID().uuidString).fossil").path
+        let made = FossilEngine.shared.runNow(["init", path])
+        XCTAssertTrue(made.succeeded, made.output)
+    }
+
+    override func tearDown() {
+        AppPosts.clear(fileName)
+        try? FileManager.default.removeItem(atPath: path)
+    }
+
+    func testForumReplyIsStoredAndPendingConfirmation() async throws {
+        let root = ConversationArtifact.forumThread(title: "Test thread", user: "writer", body: "First post")
+        _ = try PostArtifactWriter.write(root, kind: .thread, fossilPath: path)
+        let thread = try XCTUnwrap(ConversationReader.threads(repoID: UUID(), fossilPath: path).first)
+        let latest = try XCTUnwrap(thread.posts.last)
+
+        let hash = try await ConversationWriter.reply(in: thread.id, to: nil, latest: latest,
+                                                       login: "writer", body: "Reply", fossilPath: path)
+
+        XCTAssertEqual(AppPosts.pending(fileName), [hash])
+        let posts = ConversationReader.threads(repoID: thread.id.repoID, fossilPath: path).first?.posts ?? []
+        XCTAssertEqual(posts.first(where: { $0.hash == hash })?.inReplyTo, latest.hash)
+    }
+
+    func testTicketCommentIsStoredAndPendingConfirmation() async throws {
+        let made = await FossilEngine.shared.run(["ticket", "add", "title", "Test ticket",
+                                                 "icomment", "First comment", "-R", path])
+        XCTAssertTrue(made.succeeded, made.output)
+        let ticket = try XCTUnwrap(ConversationReader.tickets(repoID: UUID(), fossilPath: path).first)
+        let latest = try XCTUnwrap(ticket.posts.last)
+
+        let hash = try await ConversationWriter.reply(in: ticket.id, to: nil, latest: latest,
+                                                       login: "writer", body: "Reply", fossilPath: path)
+
+        XCTAssertEqual(AppPosts.pending(fileName), [hash])
+        let posts = ConversationReader.tickets(repoID: ticket.id.repoID, fossilPath: path).first?.posts ?? []
+        XCTAssertEqual(posts.first(where: { $0.hash == hash })?.body, "Reply")
+    }
+}
+
 /// The pure rules behind the conversations screens (Models/Conversation.swift):
 /// composing artifacts Fossil accepts, reading them back, assembling threads,
 /// and the unread/notification bookkeeping.

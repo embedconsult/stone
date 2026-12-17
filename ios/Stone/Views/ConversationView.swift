@@ -410,9 +410,10 @@ struct ConversationView: View {
             let note = body.trimmingCharacters(in: .whitespacesAndNewlines)
             if !note.isEmpty { body = question.decision(on: target.hash, note: note) }
         }
+        let hash: String
         do {
-            try await ConversationWriter.reply(in: id, to: replyTarget, latest: latest, login: login,
-                                               body: body, fossilPath: fossilPath)
+            hash = try await ConversationWriter.reply(in: id, to: replyTarget, latest: latest, login: login,
+                                                      body: body, fossilPath: fossilPath)
         } catch {
             errorText = error.localizedDescription
             return
@@ -439,18 +440,34 @@ struct ConversationView: View {
             // The reply has gone out (or failed): the spinner stops here, not
             // after the scan of every repo's conversations and the reload
             // below, which on a big forum took long enough to look stuck
-            // (maintainer's bug, stone forum 16ffecccf9).
+            // (maintainer's bug, stone forum 16ffecccf9). "Sent" waits for
+            // the server to confirm the reply (RepoStore.confirmAppPosts): a
+            // login without Check-In syncs with no error and sends nothing.
             sending = false
             if let reason = RepoStore.detectLocalSQLiteFailure(output) ?? RepoStore.detectAuthFailure(output) {
                 sendStatus = "Saved on this phone; it will go out with the next sync. (\(reason))"
             } else {
-                sendStatus = "Sent"
+                let confirmed = !AppPosts.pending(repo.fileName).contains(hash)
+                if confirmed {
+                    sendStatus = "Sent"
+                } else {
+                    let reason: String
+                    switch store.syncRecords[repo.id]?.status {
+                    case .authFailed(let text)?, .failure(let text)?, .localFailure(let text)?:
+                        reason = text
+                    default:
+                        reason = "Stone couldn't confirm receipt after this sync."
+                    }
+                    sendStatus = "Saved on this phone; the server doesn't have it yet: \(reason)"
+                }
                 let received = RepoStore.parseArtifactCounts(output)?.received ?? 0
                 await BackgroundSyncScheduler.scanAndNotify(store: store, receivedCounts: [repo.id: received])
                 await reload()
-                Task {
-                    try? await Task.sleep(for: .seconds(3))
-                    if sendStatus == "Sent" { sendStatus = nil }
+                if confirmed {
+                    Task {
+                        try? await Task.sleep(for: .seconds(3))
+                        if sendStatus == "Sent" { sendStatus = nil }
+                    }
                 }
             }
         } catch {

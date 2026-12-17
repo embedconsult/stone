@@ -322,12 +322,13 @@ final class RepoStore: ObservableObject {
         }
     }
 
-    /// After a sync, the server confirms each app post still pending on
-    /// this phone (AppPosts, from ocx_host_v1's forum_post). One it has is
-    /// done; one it lacks is a fault shown as this sync's result, with the
+    /// After a sync, check the server for posts still pending on this phone
+    /// (AppPosts, from app posts and Conversation replies). Remove confirmed
+    /// posts and show any missing ones as this sync's result, with the
     /// cause when the server says it: a login without Check-In (`i`) gets
     /// "pull only", which Fossil's client never prints, so the post would
-    /// otherwise sit on the phone with "Synced" shown (One Place, Dec 3).
+    /// otherwise sit on the phone with "Synced" shown (One Place, Dec 3;
+    /// for Conversation replies, Baseball Beagle on Fossil 2.27, Dec 17).
     /// Nothing is retried here; Fossil's next sync offers the post again.
     /// A post the server never takes keeps the repository's sync shown as
     /// failed, by design: it is only on this phone until someone acts.
@@ -342,7 +343,7 @@ final class RepoStore: ObservableObject {
             do {
                 if try await session.hasArtifact(hash) { AppPosts.remove(hash, key) } else { missing.append(hash) }
             } catch {
-                let why = "Stone couldn't check that the server has an app's post \(hash.prefix(10)): \(error.localizedDescription)"
+                let why = "Stone couldn't check that the server has the post written on this phone (\(hash.prefix(10))): \(error.localizedDescription)"
                 logOnce("confirm \(repo.name)", "\(repo.name): \(why)")
                 record(.failure(why), trigger: trigger, log: log, for: repo.id)
                 return
@@ -353,9 +354,9 @@ final class RepoStore: ObservableObject {
         let status: RepoSyncStatus
         if await session.canCheckIn() == false {
             status = .authFailed("Pull only: this login has no Check-In (i) on the server, so it took nothing from this phone. "
-                                 + "An app's post (\(posts)) is only on this phone.")
+                                 + "Pending posts (\(posts)) are only on this phone.")
         } else {
-            status = .failure("The server doesn't have an app's post (\(posts)) after this sync; it is only on this phone.")
+            status = .failure("The server doesn't have the pending posts (\(posts)) written on this phone.")
         }
         let text: String
         switch status {
@@ -531,7 +532,7 @@ final class RepoStore: ObservableObject {
             setReadOnly(repo.id, true, holding: Array(waiting))
             let posts = AppPosts.pending(repo.fileName).count
             if !waiting.isEmpty || posts > 0 {
-                let what = waiting.isEmpty ? "\(posts) app post(s)" : "\(waiting.count) thing(s)"
+                let what = waiting.isEmpty ? "\(posts) pending post(s)" : "\(waiting.count) thing(s)"
                 lastSyncLog = annotated
                 throw StoreError.fossil("\(what) made on this phone can't be sent: this login may only read \(repo.name) here.\n\n" + annotated)
             }
