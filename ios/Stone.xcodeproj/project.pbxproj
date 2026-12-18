@@ -30,6 +30,7 @@
 		A1F0552BF88DCFFB3254E68B /* RepoStoreSyncCredentialTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E1ABCB26DDB3A1C7339580A /* RepoStoreSyncCredentialTests.swift */; };
 		E0B666C794E05E8DFFE26B5C /* FossilEngineServerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8C022B8B9872071DA204C69 /* FossilEngineServerTests.swift */; };
 		5E7715A0B11C5EAA00000401 /* RealSyncTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E7715A0B11C5EAA00000402 /* RealSyncTests.swift */; };
+		5E7715A0B11C5EAA00000403 /* RemotesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E7715A0B11C5EAA00000404 /* RemotesTests.swift */; };
 		C93147D7DDE725E6D119F89E /* BuildIdentityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51C5229E290E03D30B958641 /* BuildIdentityTests.swift */; };
 		5E7715A0B11C5EAA00000503 /* AppScreenLogTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E7715A0B11C5EAA00000504 /* AppScreenLogTests.swift */; };
 		B77196F39E0D2DE9B4C46736 /* XCTest.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 617096E1A68C1784B86BDF02 /* XCTest.framework */; };
@@ -113,6 +114,7 @@
 		4E1ABCB26DDB3A1C7339580A /* RepoStoreSyncCredentialTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepoStoreSyncCredentialTests.swift; sourceTree = "<group>"; };
 		E8C022B8B9872071DA204C69 /* FossilEngineServerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FossilEngineServerTests.swift; sourceTree = "<group>"; };
 		5E7715A0B11C5EAA00000402 /* RealSyncTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RealSyncTests.swift; sourceTree = "<group>"; };
+		5E7715A0B11C5EAA00000404 /* RemotesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemotesTests.swift; sourceTree = "<group>"; };
 		51C5229E290E03D30B958641 /* BuildIdentityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BuildIdentityTests.swift; sourceTree = "<group>"; };
 		D62D5B0A5BBCBDA017DF842B /* StoneTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = StoneTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		617096E1A68C1784B86BDF02 /* XCTest.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = XCTest.framework; path = Library/Frameworks/XCTest.framework; sourceTree = DEVELOPER_DIR; };
@@ -274,6 +276,7 @@
 				4E1ABCB26DDB3A1C7339580A /* RepoStoreSyncCredentialTests.swift */,
 				E8C022B8B9872071DA204C69 /* FossilEngineServerTests.swift */,
 				5E7715A0B11C5EAA00000402 /* RealSyncTests.swift */,
+				5E7715A0B11C5EAA00000404 /* RemotesTests.swift */,
 				51C5229E290E03D30B958641 /* BuildIdentityTests.swift */,
 				5E7715A0B11C5EAA00000504 /* AppScreenLogTests.swift */,
 				C5CBC2F3733E6F06A44BC147 /* MaintainerRequestScannerTests.swift */,
@@ -512,6 +515,7 @@
 				A1F0552BF88DCFFB3254E68B /* RepoStoreSyncCredentialTests.swift in Sources */,
 				E0B666C794E05E8DFFE26B5C /* FossilEngineServerTests.swift in Sources */,
 				5E7715A0B11C5EAA00000401 /* RealSyncTests.swift in Sources */,
+				5E7715A0B11C5EAA00000403 /* RemotesTests.swift in Sources */,
 				C93147D7DDE725E6D119F89E /* BuildIdentityTests.swift in Sources */,
 				5E7715A0B11C5EAA00000503 /* AppScreenLogTests.swift in Sources */,
 				C8398D9753F0C9AF1ABF1D93 /* MaintainerRequestScannerTests.swift in Sources */,

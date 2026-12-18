@@ -590,8 +590,8 @@ final class ForegroundSync {
     /// runs, which covers it.
     private static func wakeSync(_ id: UUID, store: RepoStore) async {
         guard !store.isSyncingAll, let repo = store.repos.first(where: { $0.id == id }) else { return }
-        guard let output = try? await store.sync(repo, trigger: .wake) else { return }
-        let received = RepoStore.parseArtifactCounts(output)?.received ?? 0
+        guard (try? await store.sync(repo, trigger: .wake)) != nil else { return }
+        let received = store.lastSyncReceivedCounts[repo.id] ?? 0
         await BackgroundSyncScheduler.scanAndNotify(store: store, receivedCounts: [repo.id: received])
     }
 }

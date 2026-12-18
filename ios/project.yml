@@ -93,6 +93,9 @@ targets:
     platform: iOS
     sources:
       - path: StoneTests
+        excludes:
+          - RemotesTests.swift
+      - path: StoneTests/RemotesTests.swift
     dependencies:
       - target: Stone
     settings:

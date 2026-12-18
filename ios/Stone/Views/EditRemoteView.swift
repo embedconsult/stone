@@ -12,6 +12,11 @@ struct EditRemoteView: View {
     @State private var remoteURL: String
     @State private var username: String
     @State private var password = ""
+    @State private var extraRemotes: [RepoStore.ExtraRemote] = []
+    @State private var extraName = ""
+    @State private var extraURL = ""
+    @State private var remoteError: String?
+    @State private var changingRemotes = false
 
     init(repo: Repo) {
         self.repo = repo
@@ -40,7 +45,52 @@ struct EditRemoteView: View {
                             .foregroundStyle(.red)
                     }
                 }
+                Section {
+                    ForEach(extraRemotes) { remote in
+                        VStack(alignment: .leading) {
+                            Text(remote.name)
+                            Text(verbatim: remote.url)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            if let status = store.syncRecords[repo.id]?.remotes.dropFirst()
+                                .first(where: { $0.name == remote.name })?.status {
+                                let reason = status.failureReason
+                                Text(verbatim: reason ?? "Synced")
+                                    .font(.footnote)
+                                    .foregroundStyle(reason == nil ? Color.green : Color.red)
+                            }
+                        }
+                        .deleteDisabled(changingRemotes)
+                    }
+                    .onDelete { offsets in
+                        let names = offsets.map { extraRemotes[$0].name }
+                        Task { await deleteRemotes(names) }
+                    }
+                    VStack(alignment: .leading) {
+                        TextField("Name", text: $extraName)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("URL", text: $extraURL)
+                            .textInputAutocapitalization(.never)
+                            .keyboardType(.URL)
+                            .autocorrectionDisabled()
+                        Button("Add") { Task { await addRemote() } }
+                            .buttonStyle(.borderless)
+                            .disabled(extraName.isEmpty || extraURL.isEmpty)
+                    }
+                    .disabled(changingRemotes)
+                    if let remoteError {
+                        Text(verbatim: remoteError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                } header: {
+                    Text("Remotes")
+                } footer: {
+                    Text("Adding or deleting an extra remote takes effect immediately.")
+                }
             }
+            .task { await changeRemotes {} }
             .navigationTitle("Edit Remote")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -55,6 +105,36 @@ struct EditRemoteView: View {
                     .disabled(!isValid)
                 }
             }
+        }
+    }
+
+    private func addRemote() async {
+        await changeRemotes {
+            try await store.addExtraRemote(name: extraName, url: extraURL, at: store.fileURL(for: repo).path)
+            extraName = ""
+            extraURL = ""
+        }
+    }
+
+    private func deleteRemotes(_ names: [String]) async {
+        await changeRemotes {
+            for name in names {
+                try await store.deleteExtraRemote(name: name, at: store.fileURL(for: repo).path)
+                extraRemotes.removeAll { $0.name == name }
+            }
+        }
+    }
+
+    private func changeRemotes(_ change: () async throws -> Void) async {
+        guard !changingRemotes else { return }
+        changingRemotes = true
+        defer { changingRemotes = false }
+        remoteError = nil
+        do {
+            try await change()
+            extraRemotes = try await store.extraRemotes(at: store.fileURL(for: repo).path)
+        } catch {
+            remoteError = error.localizedDescription
         }
     }
 
