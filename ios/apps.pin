@@ -27,3 +27,6 @@ airport-game airport-game 296ff54db3b87d6df8dbae02f2abcd0face45021 4e04036df90b5
 
 # Tetrahedron: the R1 face, edge and tip simulator, keeping Stone's bars; memory fix, true phone proportions, pinch to zoom (accepted Dec 14, tetrahedron 4c7bb5b16c).
 tetrahedron tetrahedron 0016cf50714a2107f566e4c3ba6574c8d63c08da 0e86cd85208a7bff22e5b6198208b2c85c06d7e71d1cf01319f59904c95087a4 b6ae9ae703e4ea0536e788f666414d92cb09e46b59b74b31a465a4267ca1677a https://ollama.openbeagle.org/tetrahedron/ext/ocx2-cgi/wasm/tetrahedron/0e86cd85208a/app.wasm https://ollama.openbeagle.org/tetrahedron/ext/ocx2-cgi/wasm/tetrahedron/0e86cd85208a/release.txt
+
+# Media: stone-media's first release; feeds and files as tickets, an episode cache through Stone's host cache, and play/pause (accepted Dec 19 5:35 PM, stone-media 397288bcc634).
+media stone-media 2c67524db1e4f13c184e8e69987a1058d616dbf4 397288bcc6346e44a224a1ff1077b8f6aaa78b67d6c707750935c1fd505fc4c5 c86374b23b28bfa94f25cbe3eabb72742453468f57be5a75fdfc56625c26a5c6 https://ollama.openbeagle.org/stone-media/ext/ocx2-cgi/wasm/media/397288bcc634/app.wasm https://ollama.openbeagle.org/stone-media/ext/ocx2-cgi/wasm/media/397288bcc634/release.txt
