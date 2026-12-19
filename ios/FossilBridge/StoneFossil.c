@@ -1356,7 +1356,9 @@ static void shell_content(sqlite3_context *ctx, int argc, sqlite3_value **argv) 
 }
 
 static int shell_put_quoted(char **b, size_t *l, size_t *c, const char *s) {
-    /* Match the bundled shell’s qrfEncodeText, including control characters. */
+    /* Quote-mode text matches the bundled shell’s qrfEncodeText, including
+       control characters. Unlike the shell, Stone passes control characters
+       through raw in list mode and treats BLOBs as text in quote mode. */
     char *quoted = sqlite3_mprintf("%#Q", s);
     if (!quoted) return -1;
     int rc = query_buf_append(b, l, c, quoted, strlen(quoted));

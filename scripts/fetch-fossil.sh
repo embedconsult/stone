@@ -13,6 +13,7 @@
 set -euo pipefail
 
 FOSSIL_VERSION="2.28"
+FOSSIL_SHA256="84c18824ca227e7602d2408b663c3747f754ad306ed5c73ddab959d6589538a6"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VENDOR_DIR="${REPO_ROOT}/vendor"
 SRC_DIR="${VENDOR_DIR}/fossil-src-${FOSSIL_VERSION}"
@@ -30,6 +31,19 @@ if [[ ! -f "${TARBALL}" ]]; then
   echo "Downloading Fossil ${FOSSIL_VERSION} source..."
   curl -fsSL --max-time 120 --retry 3 --retry-delay 5 -o "${TARBALL}" "${URL}" \
     || { rc=$?; echo "$(basename "$0"): curl exit ${rc} downloading ${URL}" >&2; exit "${rc}"; }
+fi
+
+if command -v sha256sum >/dev/null; then
+  actual="$(sha256sum < "${TARBALL}")"
+elif command -v shasum >/dev/null; then
+  actual="$(shasum -a 256 < "${TARBALL}")"
+else
+  echo "Neither sha256sum nor shasum is available" >&2
+  exit 1
+fi
+if [[ "${actual%% *}" != "${FOSSIL_SHA256}" ]]; then
+  echo "SHA-256 mismatch for ${TARBALL}: expected ${FOSSIL_SHA256}, actual ${actual%% *}" >&2
+  exit 1
 fi
 
 echo "Extracting into ${SRC_DIR}..."

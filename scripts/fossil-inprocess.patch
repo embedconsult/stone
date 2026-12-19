@@ -18,6 +18,7 @@ all from the single HTTP request entry point, cgi_handle_http_request():
   src/etag.c     etag_reset_state()   the once-per-request ETag buffer
   src/cookies.c  cookie_reset_state() display-prefs cookie cache (dangling ptrs)
   src/style.c    style_reset_state()  submenu buttons/controls, header flags, JS
+  src/robot.c    robot_reset_state()  client proof/verdict, restriction list
 
 It also guards one piece of *process-scoped* one-time init that the reset model
 does not cover:
@@ -34,6 +35,10 @@ they need resetting at the top of fossil_main() itself -- src/main.c, right
 after the existing memset(&g,...) -- rather than at the HTTP entry point,
 since plain CLI-style commands (sync, clone, configuration pull) never go
 through cgi_handle_http_request() at all:
+
+  src/branch.c   branch_reset_state()  cached main branch name
+  src/login.c    login_reset_lifespan()  cached anonymous cookie lifetime
+  src/timeline.c timeline_reset_mark_leaves()  timeline-mark-leaves setting
 
   src/manifest.c manifest_reset_state()  three statics client_sync's manifest
                  crosslinking touches, all of which Fossil's own comments
