@@ -393,7 +393,10 @@ final class PluginSchemeHandler: NSObject, WKURLSchemeHandler, ObservableObject 
         // it with JSON {"error": why}, which a page script can show.
         // A write needs a POST sent by the app's own page: its document and,
         // when WebKit gives one, its Origin are stone-plugin:// (the view
-        // also never leaves that scheme; PluginWebView).
+        // also never leaves that scheme; PluginWebView). The scheme alone names
+        // the app: each open app gets its own handler bound to its module and
+        // context (PluginView.swift:100), registered in a configuration of its
+        // own (makeUIView), so no stone-plugin request reaches another app.
         let origin = request.value(forHTTPHeaderField: "Origin")
         let ownPage = request.mainDocumentURL?.scheme == Self.scheme
             && (origin == nil || origin!.hasPrefix("\(Self.scheme)://"))

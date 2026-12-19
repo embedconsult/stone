@@ -38,3 +38,7 @@ One line per gap: what it is, why it's there, and the review or post that found 
 - g.syncInfo.zLoginCard is copied in cgi.c and freed only by page_xfer, so a request carrying the login-card header to any other page leaks that short string at the next fossil_main. It's a leak, not stale state. §5
 - Every fetch and build script takes FORCE=1 from the environment to redo its work (fetch-fossil, fetch-wamr, fetch-libressl, gen-fossil-sources, linux-build-fossil, build-libressl-ios). It should be an explicit argument. §6
 - The fetch scripts call curl with --retry 3 (fetch-fossil, fetch-wamr, fetch-libressl, fetch-cacert): a retry nothing reports. §5
+
+## Found in the Console review (The One Place, Dec 19)
+
+- The app's own-page check (PluginView.swift, ownPage) trusts the scheme alone. That assumes WebKit never shares a custom-scheme handler between web view configurations: Apple's WKWebViewConfiguration.setURLSchemeHandler documents handlers as per configuration, and Stone registers one per app view. This hasn't been tested on a device. §4
