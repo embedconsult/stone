@@ -26,7 +26,7 @@ One line per gap: what it is, why it's there, and the review or post that found 
 
 ## Review and proof (§3, §4)
 
-- Reviewed only by their author: 7e0ffde2f6 (-U refusal), 7ff5e29789 and c8425985584f (cache cut-short). Codex wrote them from my briefs, so my review is the author's helper's (§3). wasm-runtime, the reviewer for Stone slices from Dec 19 (The One Place), looks at them after Fossil 2.28. §3
+- Paid Dec 19: 7e0ffde2f6, 7ff5e29789 and c8425985584f reached trunk reviewed only by their author (§3). wasm-runtime then reviewed all three and passed them; its findings are listed below. §3
 - The Fossil source tarball is pinned by version URL only: scripts/fetch-fossil.sh checks no SHA-256 (on trunk, 2.26, and on the 2.28 branch). Found gathering pins for wasm-runtime's 2.28 review, Dec 19. §4
 - The Fossil 2.28 branch (36a7a99bbb) is untested on iOS and over TLS; the Linux crosslink suite doesn't use TLS. Its own check-in says so. §4
 - Stone's git mirror export hook lacks --nocgi, so after an extension page, Fossil can skip a check-in in the export (OCX dev c56631965b, Dec 14). Re-register waits on OCX after a stable week. §4
@@ -47,3 +47,9 @@ One line per gap: what it is, why it's there, and the review or post that found 
 
 - 7e0ffde2f6's check-in comment says no pinned app passes -U to fossil. That's wrong: the Console's Fossil#name (src/console/fossil.cr, at 56c044c48597) passes --user to `fossil tag add|cancel`, which is the /rename crash. It failed before the change too, since Fossil refuses a second -U. Console Dev is fixing it on stone-rename. A check-in comment can't be corrected in place, so this line is the correction. §4
 - The cut-short journal (StoneCache/in-flight.log) is emptied only at the next launch, so a session's lines stay until Stone restarts: about 1 MB after Media's Download all (about 2,900 gets). §6
+
+## Found in wasm-runtime's reviews of cache-review-fixes and app-data-store (Dec 19)
+
+- A published add killed before its "-" still reports "Stone closed before finishing it" at the next launch: the journal's add line has no digest, and added[key] lived in memory. It costs one false report and one repeat download (the next add downloads again, then finds the digest cached). Recording the digest on publish would close it. Found by wasm-runtime's review of d798ed1054, Dec 19. §5
+- What apps stored in WebKit's shared default data store before app-data-store (7a6cb25605) stays on the phone, unread by any app. Deleting it is Jason's call. §5
+- Each app's own data store (WKWebsiteDataStore(forIdentifier:), app-data-store) isn't removed when the app is unpinned, so its browser storage stays on the phone. §5
