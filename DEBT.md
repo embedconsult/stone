@@ -42,3 +42,8 @@ One line per gap: what it is, why it's there, and the review or post that found 
 ## Found in the Console review (The One Place, Dec 19)
 
 - The app's own-page check (PluginView.swift, ownPage) trusts the scheme alone. That assumes WebKit never shares a custom-scheme handler between web view configurations: Apple's WKWebViewConfiguration.setURLSchemeHandler documents handlers as per configuration, and Stone registers one per app view. This hasn't been tested on a device. §4
+
+## Found in wasm-runtime's review of 7e0ffde2f6, 7ff5e29789 and c8425985584f (Dec 19)
+
+- 7e0ffde2f6's check-in comment says no pinned app passes -U to fossil. That's wrong: the Console's Fossil#name (src/console/fossil.cr, at 56c044c48597) passes --user to `fossil tag add|cancel`, which is the /rename crash. It failed before the change too, since Fossil refuses a second -U. Console Dev is fixing it on stone-rename. A check-in comment can't be corrected in place, so this line is the correction. §4
+- The cut-short journal (StoneCache/in-flight.log) is emptied only at the next launch, so a session's lines stay until Stone restarts: about 1 MB after Media's Download all (about 2,900 gets). §6
