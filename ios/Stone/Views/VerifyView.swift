@@ -326,6 +326,7 @@ struct VerifyView: View {
         session.auto.append(failedFetchSaysWhy())
         session.auto.append(binaryPageWhole())
         session.auto.append(await labWorkerRuns())
+        session.auto.append(await AppMenuProbe.browserStorage())
         session.auto.append(await appMenuHook())
         session.auto.append(await fullScreenOptIn())
         session.auto.append(await uvSyncOptIn())
@@ -818,7 +819,7 @@ struct VerifyView: View {
 
             """#
             try Data(journal.utf8).write(to: leftover, options: .atomic)
-            HostCache.loadLeftovers(from: leftover)
+            HostCache.loadLeftovers(from: leftover, log: false)
             let status = HostCache.status(bad)
             let emptied = try Data(contentsOf: leftover).isEmpty
             cutShort = emptied && HostCache.status(good)["state"] as? String == "absent"
@@ -1576,11 +1577,65 @@ final class AppMenuProbe: NSObject, WKScriptMessageHandler {
         return chrome.uvRead ?? "no uv-sync reading in \(Int(seconds)) s"
     }
 
-    private func load(_ html: String, seconds: Double, until done: (AppChrome) -> Bool) async -> AppChrome {
+    static func browserStorage() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "App pages share local storage only within the same store")
+        let sharedID = UUID()
+        let first = "verify-\(UUID())"
+        let second = "verify-\(UUID())"
+        var failures = [String]()
+
+        func pair(_ label: String, store: WKWebsiteDataStore?) async {
+            func page(_ script: String, app: String) async -> String {
+                let probe = AppMenuProbe()
+                let html = """
+                    <!doctype html><script>
+                    const report = value => window.webkit.messageHandlers.probe.postMessage(value);
+                    try { \(script) } catch (e) { report("error: " + e.message); }
+                    </script>
+                    """
+                _ = await probe.load(html, seconds: 15, app: app, store: store) { _ in false }
+                return probe.said ?? "no answer in 15 s"
+            }
+
+            let value = UUID().uuidString
+            let write = "localStorage.setItem('stone-verify', '\(value)'); report('written');"
+            let written = await page(write, app: first)
+            guard written == "written" else {
+                failures.append("\(label) write: \(written)")
+                return
+            }
+            let result = await page("report(JSON.stringify(localStorage.getItem('stone-verify')));", app: second)
+            let expected = store == nil ? "null" : "\"\(value)\""
+            if result != expected { failures.append("\(label) read: expected \(expected), got \(result)") }
+        }
+
+        await pair("Same store", store: WKWebsiteDataStore(forIdentifier: sharedID))
+        await pair("Different apps", store: nil)
+        for id in Set([sharedID, PluginSchemeHandler.storeID(for: first), PluginSchemeHandler.storeID(for: second)]) {
+            do { try await WKWebsiteDataStore.remove(forIdentifier: id) }
+            catch { failures.append("Removing store \(id): \(error.localizedDescription)") }
+        }
+        outcome.passed = failures.isEmpty
+        outcome.detail = failures.isEmpty ? "Same store read the value. Different app read null." : failures.joined(separator: "\n")
+        return outcome
+    }
+
+    private func load(_ html: String, seconds: Double, app: String? = nil, store: WKWebsiteDataStore? = nil,
+                      until done: (AppChrome) -> Bool) async -> AppChrome {
         let chrome = AppChrome()
-        let handler = PluginSchemeHandler(module: [], context: PluginHost.Context(home: nil, others: []),
+        let handler = PluginSchemeHandler(module: [], context: PluginHost.Context(home: nil, others: [], app: app ?? ""),
                                           runner: { _, _, _, _, _, _ in AppMenuProbe.output(html) })
         let configuration = WKWebViewConfiguration()
+        if let store {
+            configuration.websiteDataStore = store
+        } else if app != nil {
+            handler.configureStorage(on: configuration)
+            // Never let a regression write Verify’s marker to the default store.
+            guard configuration.websiteDataStore.identifier != nil, configuration.websiteDataStore !== WKWebsiteDataStore.default() else {
+                said = "missing app store identifier"
+                return chrome
+            }
+        }
         configuration.setURLSchemeHandler(handler, forURLScheme: PluginSchemeHandler.scheme)
         chrome.install(on: configuration)
         configuration.userContentController.add(self, name: "probe")

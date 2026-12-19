@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import WebKit
 
@@ -356,6 +357,7 @@ final class AppChrome: NSObject, ObservableObject, WKScriptMessageHandler, UIGes
 }
 
 /// Answers the page's requests (scheme stone-plugin) by running the module.
+/// Each app has its own website data store for browser storage.
 final class PluginSchemeHandler: NSObject, WKURLSchemeHandler, ObservableObject {
     static let scheme = "stone-plugin"
 
@@ -381,6 +383,20 @@ final class PluginSchemeHandler: NSObject, WKURLSchemeHandler, ObservableObject 
         self.module = module
         self.context = context
         self.runner = runner
+    }
+
+    static func storeID(for app: String) -> UUID {
+        var b = Array(SHA256.hash(data: Data(("stone-app-store:" + app).utf8)).prefix(16))
+        b[6] = (b[6] & 0x0f) | 0x50
+        b[8] = (b[8] & 0x3f) | 0x80
+        return UUID(uuid: (b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                           b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]))
+    }
+
+    @MainActor
+    func configureStorage(on configuration: WKWebViewConfiguration) {
+        // What apps stored in the shared default store stays there, unread by any app.
+        configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: Self.storeID(for: context.app))
     }
 
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
@@ -599,6 +615,7 @@ private struct PluginWebView: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.setURLSchemeHandler(handler, forURLScheme: PluginSchemeHandler.scheme)
+        handler.configureStorage(on: configuration)
         chrome.install(on: configuration)
         let view = WKWebView(frame: .zero, configuration: configuration)
         chrome.attach(to: view)
