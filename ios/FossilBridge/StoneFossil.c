@@ -913,7 +913,12 @@ static void shell_content(sqlite3_context *ctx, int argc, sqlite3_value **argv);
  *   deletion shunned after the last rebuild), its forumpost row is hidden
  *   too, so an app sees the previous revision as the newest and shows that
  *   text. Fossil's own forum shows a placeholder or nothing. Asked for by
- *   social-badge; left, as rare on a phone clone. */
+ *   social-badge; left, as rare on a phone clone.
+ * - filename is readable whole, so a file name used only on a private
+ *   branch shows (wasm-runtime's W.25d review: after a --private commit
+ *   adding secret.txt, SELECT name FROM filename gave it). A name, not
+ *   the file's content.
+ * - main.sqlite_schema is readable: the tables' shape, no rows. */
 #define APP_SHOWN(key) key " NOT IN (SELECT rid FROM main.private UNION " \
     "SELECT rid FROM main.blob WHERE uuid IN (SELECT uuid FROM main.shun))"
 static const char *const app_views[][2] = {
