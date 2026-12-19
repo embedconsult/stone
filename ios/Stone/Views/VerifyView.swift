@@ -807,6 +807,29 @@ struct VerifyView: View {
         let stranger = PluginHost.Context(home: nil, others: [], writable: false, app: "verify-other")
         _ = HostCache.answer(["operation": "drop", "sha3": good], post)
         _ = HostCache.answer(["operation": "drop", "sha3": bad], post)
+        let leftover = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        var cutShort = false
+        do {
+            defer { try? FileManager.default.removeItem(at: leftover) }
+            let journal = #"""
+            {"op":"+","kind":"get","key":"\#(bad)","size":1484,"url":"\#(url)"}
+            {"op":"+","kind":"get","key":"\#(good)","size":1484,"url":"\#(url)"}
+            {"op":"-","key":"\#(good)"}
+
+            """#
+            try Data(journal.utf8).write(to: leftover, options: .atomic)
+            HostCache.loadLeftovers(from: leftover)
+            let status = HostCache.status(bad)
+            let emptied = try Data(contentsOf: leftover).isEmpty
+            cutShort = emptied && HostCache.status(good)["state"] as? String == "absent"
+                && status["state"] as? String == "failed"
+                && status["message"] as? String == "Stone closed before finishing it"
+        } catch {
+            outcome.passed = false
+            outcome.detail = "Couldn't write the unfinished get: \(error)"
+            return outcome
+        }
+        _ = HostCache.answer(["operation": "drop", "sha3": bad], post)
         let refused = HostCache.answer(["operation": "get", "sha3": good, "url": url, "size": 1484], page)
         let getNeedsPost = (refused["error"] as? [String: Any])?["code"] as? String == "denied"
         _ = HostCache.answer(["operation": "get", "sha3": good, "url": url, "size": 1484], post)
@@ -842,11 +865,12 @@ struct VerifyView: View {
         let addNamed = added["state"] as? String == "cached" && added["sha3"] as? String == good
         _ = HostCache.answer(["operation": "drop", "sha3": good], post)
         outcome.passed = goodState == "cached" && text == "Stone" && badState == "failed" && notCached
-            && scoped && getNeedsPost && linked && unlinked && addNamed
+            && scoped && getNeedsPost && linked && unlinked && addNamed && cutShort
         outcome.detail = "match: \(goodState), read \"\(text)\"; mismatch: \(badState) \(badMessage.prefix(60))"
             + (notCached ? "" : "; a read of the refused file didn't say not_cached")
             + (scoped ? "" : "; another app could read it") + (getNeedsPost ? "" : "; get went ahead without a POST")
             + (linked ? "; playable as .mp3" : "; no playable link") + (unlinked ? "" : "; drop left the link")
+            + (cutShort ? "" : "; the unfinished get didn't report that Stone closed")
             + (addNamed ? "; add named it by its SHA3" : "; add gave \(added["state"] ?? "nothing") \(added["sha3"] ?? added["error"] ?? "")")
         return outcome
     }
