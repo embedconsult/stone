@@ -1325,7 +1325,7 @@ enum HostCache {
     private static var journal: FileHandle?
     private static let lock: NSLock = {
         // Static initialization finishes before any caller can take the lock.
-        readLeftovers(from: inFlightFile)
+        readLeftovers(from: inFlightFile, log: true)
         return NSLock()
     }()
 
@@ -1360,20 +1360,20 @@ enum HostCache {
         }
     }
 
-    static func loadLeftovers(from file: URL) {
+    static func loadLeftovers(from file: URL, log: Bool) {
         lock.lock()
         defer { lock.unlock() }
-        readLeftovers(from: file)
+        readLeftovers(from: file, log: log)
     }
 
-    private static func readLeftovers(from file: URL) {
+    private static func readLeftovers(from file: URL, log: Bool) {
         let data: Data
         do {
             data = try Data(contentsOf: file)
         } catch CocoaError.fileReadNoSuchFile {
             return
         } catch {
-            HangLog.appFault("cache in-flight read failed", String(describing: error))
+            if log { HangLog.appFault("cache in-flight read failed", String(describing: error)) }
             return
         }
         guard !data.isEmpty else { return }
@@ -1397,9 +1397,11 @@ enum HostCache {
                 skipped += 1
             }
         }
-        if skipped > 0 {
+        if log && skipped > 0 {
             HangLog.appFault("cache in-flight read failed", "Skipped \(skipped) malformed journal lines")
         }
+        // Stone can close after publishing a get but before appending its "-".
+        entries = entries.filter { $0.value.kind != "get" || size($0.key) == nil }
         let message = "Stone closed before finishing it"
         for (key, entry) in entries {
             switch entry.kind {
@@ -1412,17 +1414,23 @@ enum HostCache {
             default: continue
             }
         }
-        let leftovers = entries.values.sorted { $0.order < $1.order }
-        for kind in ["get", "add"] {
-            let urls = leftovers.compactMap { $0.kind == kind ? $0.url : nil }
-            guard !urls.isEmpty else { continue }
-            let sample = urls.prefix(5).joined(separator: ", ")
-            let more = urls.count > 5 ? " and \(urls.count - 5) more" : ""
-            HangLog.appFault("cache \(kind) cut short",
-                             "The host cache didn't finish \(urls.count) \(kind)s: Stone closed before finishing them. \(sample)\(more)")
+        if log {
+            let leftovers = entries.values.sorted { $0.order < $1.order }
+            for kind in ["get", "add"] {
+                let urls = leftovers.compactMap { $0.kind == kind ? $0.url : nil }
+                guard !urls.isEmpty else { continue }
+                let sample = urls.prefix(5).joined(separator: ", ")
+                let more = urls.count > 5 ? " and \(urls.count - 5) more" : ""
+                let noun = urls.count == 1 ? kind : kind + "s"
+                let pronoun = urls.count == 1 ? "it" : "them"
+                HangLog.appFault("cache \(kind) cut short",
+                                 "The host cache didn't finish \(urls.count) \(noun): Stone closed before finishing \(pronoun). \(sample)\(more)")
+            }
         }
         do { try Data().write(to: file) }
-        catch { HangLog.appFault("cache in-flight write failed", String(describing: error)) }
+        catch {
+            if log { HangLog.appFault("cache in-flight write failed", String(describing: error)) }
+        }
     }
     private static var tasks: [String: (task: URLSessionDownloadTask, size: Int64, watch: NSKeyValueObservation)] = [:]
     private static var failed: [String: (message: String, size: Int64)] = [:]
