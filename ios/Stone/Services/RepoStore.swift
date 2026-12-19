@@ -202,7 +202,7 @@ final class RepoStore: ObservableObject {
 
     /// Force this clone's own "localauth" repository setting to off.
     ///
-    /// Verified against Fossil's real source (vendor/fossil-src-2.26): the
+    /// Verified against Fossil's real source (vendor/fossil-src-2.28): the
     /// embedded local server's `--localauth` flag only grants full Setup
     /// capability to loopback connections (src/login.c
     /// login_check_credentials()) when THIS repository's own "localauth"
@@ -845,7 +845,7 @@ final class RepoStore: ObservableObject {
 
     /// The words a dry-run `uv sync -n -v` prints when files made here are
     /// still unsent because the server refuses this login's upload (Fossil
-    /// 2.26 xfer.c "uv-pull-only"), as Stone says them; nil otherwise.
+    /// 2.28 xfer.c "uv-pull-only"), as Stone says them; nil otherwise.
     nonisolated static func uvUploadRefused(_ output: String) -> String? {
         guard output.range(of: "Unable to push unversioned content", options: .caseInsensitive) != nil else { return nil }
         return "The server won't take files an app shared from this phone: this login lacks write-unversioned (y) there."

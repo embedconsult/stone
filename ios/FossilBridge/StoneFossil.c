@@ -923,7 +923,7 @@ static const char *const app_views[][2] = {
     {"attachment", APP_SHOWN("attachid")}, {"ticketchng", APP_SHOWN("tkt_rid")},
     {"cherrypick", APP_SHOWN("childid")}, {"unclustered", APP_SHOWN("rid")},
     {"unsent", APP_SHOWN("rid")}, {"phantom", APP_SHOWN("rid")}, {"orphan", APP_SHOWN("rid")},
-    /* Fossil's names (url.c, login.c, captcha.c, Fossil 2.26). */
+    /* Fossil's names (sync.c, rebuild.c, captcha.c, Fossil 2.28). */
     {"config", "name NOT IN ('last-sync-pw', 'parent-project-pw') AND name NOT GLOB 'sync-pw:*' "
                "AND name NOT GLOB 'captcha-secret*'"},
 };
@@ -1356,12 +1356,12 @@ static void shell_content(sqlite3_context *ctx, int argc, sqlite3_value **argv) 
 }
 
 static int shell_put_quoted(char **b, size_t *l, size_t *c, const char *s) {
-    if (query_buf_append(b, l, c, "'", 1)) return -1;
-    for (const char *p = s; *p; p++) {
-        if (*p == '\'' && query_buf_append(b, l, c, "'", 1)) return -1;
-        if (query_buf_append(b, l, c, p, 1)) return -1;
-    }
-    return query_buf_append(b, l, c, "'", 1);
+    /* Match the bundled shell’s qrfEncodeText, including control characters. */
+    char *quoted = sqlite3_mprintf("%#Q", s);
+    if (!quoted) return -1;
+    int rc = query_buf_append(b, l, c, quoted, strlen(quoted));
+    sqlite3_free(quoted);
+    return rc;
 }
 
 int stone_fossil_query_shell(const char *repo_path, const char *sql, const char *mode,
@@ -1408,9 +1408,6 @@ int stone_fossil_query_shell(const char *repo_path, const char *sql, const char 
             for (int i = 0; i < n && !failed; i++) {
                 int type = sqlite3_column_type(stmt, i);
                 const char *text = (const char *)sqlite3_column_text(stmt, i);
-                char *real = NULL;   /* the shell prints REALs with %!.20g */
-                if (type == SQLITE_FLOAT && !list) real = sqlite3_mprintf("%!.20g", sqlite3_column_double(stmt, i));
-                if (real) text = real;
                 if (text == NULL) text = "";
                 if (i > 0) failed |= query_buf_append(&buf, &len, &cap, json || !list ? "," : "|", 1);
                 if (json) {
@@ -1429,7 +1426,6 @@ int stone_fossil_query_shell(const char *repo_path, const char *sql, const char 
                         failed |= query_buf_append(&buf, &len, &cap, text, strlen(text));
                     else failed |= shell_put_quoted(&buf, &len, &cap, text ? text : "");
                 }
-                sqlite3_free(real);
             }
             if (json) failed |= query_buf_append(&buf, &len, &cap, "}", 1);
             else failed |= query_buf_append(&buf, &len, &cap, "\n", 1);

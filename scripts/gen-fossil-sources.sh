@@ -18,7 +18,7 @@
 #
 set -euo pipefail
 
-FOSSIL_VERSION="2.26"
+FOSSIL_VERSION="2.28"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC_DIR="${REPO_ROOT}/vendor/fossil-src-${FOSSIL_VERSION}"
 PATCH="${REPO_ROOT}/scripts/fossil-inprocess.patch"

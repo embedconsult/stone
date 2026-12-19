@@ -29,7 +29,7 @@
 require "digest/md5"
 require "file_utils"
 
-SRC    = "vendor/fossil-src-2.26"
+SRC    = "vendor/fossil-src-2.28"
 BRIDGE = "ios/FossilBridge"
 WORK   = File.expand_path("build/linux-crosslink-test")
 OBJ    = "#{WORK}/obj"
@@ -181,7 +181,7 @@ run!(mainmenu, ["#{WORK}/run-mainmenu"])
 
 section "Running stone_fossil_card against OCX's card examples..."
 # Each example's build.sh is OCX's, copied unchanged, and runs `fossil` from
-# PATH: here the generated 2.26 CLI, the version the app embeds. build.sh
+# PATH: here the generated 2.28 CLI, the version the app embeds. build.sh
 # opens a checkout, which Fossil refuses inside this one, so the examples
 # are built outside it. Answers must not change after a rebuild.
 cards_run = File.tempname("stone-cards")

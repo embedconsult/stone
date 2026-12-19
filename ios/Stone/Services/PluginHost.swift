@@ -469,7 +469,7 @@ enum PluginHost {
         "uv add": Allowed(valued: ["--as"], filesOnly: true, writes: true),
         "uv cat": Allowed(),
         "uv list": Allowed(),
-        // --glob PATTERN only filters the names read (Fossil 2.26
+        // --glob PATTERN only filters the names read (Fossil 2.28
         // unversioned.c: "name GLOB %Q"); Airport Game lists its log so.
         "uv ls": Allowed(valued: ["--glob"]),
         "tag add": Allowed(flags: ["--raw"], firstArgument: "console-name", writes: true),

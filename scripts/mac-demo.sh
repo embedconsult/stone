@@ -12,7 +12,7 @@
 #
 set -euo pipefail
 
-FOSSIL_VERSION="2.26"
+FOSSIL_VERSION="2.28"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="${REPO_ROOT}/vendor/fossil-src-${FOSSIL_VERSION}"
 BRIDGE="${REPO_ROOT}/ios/FossilBridge"
@@ -23,7 +23,7 @@ if [[ ! -f "${SRC}/bld/page_index.h" || ! -f "${SRC}/autoconfig.h" ]]; then
   exit 1
 fi
 
-mkdir -p "${WORK}/obj"
+mkdir -p "${WORK}/obj-${FOSSIL_VERSION}"
 
 # --- Flag groups (verbatim from src/main.mk) ----------------------------------
 SQLITE_OPTIONS="-DNDEBUG=1 -DSQLITE_DQS=0 -DSQLITE_THREADSAFE=2 \
@@ -49,10 +49,10 @@ COMMON="-g -Os -fno-common -Wno-everything ${INCLUDES}"
 CC="$(xcrun --find clang)"
 SYSROOT="$(xcrun --show-sdk-path)"
 COMMON="-isysroot ${SYSROOT} ${COMMON}"
-OBJ="${WORK}/obj"
+OBJ="${WORK}/obj-${FOSSIL_VERSION}"
 
 # Only rebuild objects if the archive is missing (keeps reruns fast).
-if [[ ! -f "${WORK}/libfossil_mac.a" ]]; then
+if [[ ! -f "${WORK}/libfossil_mac-${FOSSIL_VERSION}.a" ]]; then
   echo "Compiling Fossil core for macOS (first run, ~1 min)..."
   ${CC} ${COMMON} ${SQLITE_OPTIONS} -c "${SRC}/extsrc/sqlite3.c"           -o "${OBJ}/sqlite3.o"
   ${CC} ${COMMON} ${SHELL_OPTIONS}  -c "${SRC}/extsrc/shell.c"             -o "${OBJ}/shell.o"
@@ -68,13 +68,13 @@ if [[ ! -f "${WORK}/libfossil_mac.a" ]]; then
     ${CC} ${COMMON} ${FOSSIL_OPTIONS} ${extra} -c "${f}" -o "${OBJ}/$(basename "${f}" .c).o"
   done
   ${CC} ${COMMON} ${FOSSIL_OPTIONS} -c "${BRIDGE}/StoneFossil.c" -o "${OBJ}/StoneFossil.o"
-  ar rcs "${WORK}/libfossil_mac.a" "${OBJ}"/*.o
+  ar rcs "${WORK}/libfossil_mac-${FOSSIL_VERSION}.a" "${OBJ}"/*.o
 fi
 
 echo "Linking demo driver..."
 ${CC} ${COMMON} ${FOSSIL_OPTIONS} -c "${REPO_ROOT}/scripts/mac-demo-driver.c" -o "${OBJ}/driver.o"
 ${CC} -isysroot "${SYSROOT}" -o "${WORK}/stone-demo" \
-  "${OBJ}/driver.o" "${WORK}/libfossil_mac.a" -lz -liconv
+  "${OBJ}/driver.o" "${WORK}/libfossil_mac-${FOSSIL_VERSION}.a" -lz -liconv
 
 # --- Prepare a repo -----------------------------------------------------------
 REPO="${1:-}"

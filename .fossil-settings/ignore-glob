@@ -1,6 +1,7 @@
 build/*
 ios/build/*
-vendor/fossil-src-2.26/*
+vendor/fossil-src-2.28/*
+vendor/fossil-src-2.28.tar.gz
 vendor/fossil-src.tar.gz
 vendor/libressl-4.1.0/*
 vendor/libressl-src.tar.gz

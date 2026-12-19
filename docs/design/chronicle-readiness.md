@@ -188,7 +188,7 @@ the write path carries zero vendored debt.
 ## Open questions
 
 - C1: **VERIFIED — caller-chosen technote-id is NOT reachable via stock Fossil.**
-  On create, `event_cmd_commit` (`vendor/fossil-src-2.26/src/event.c:583`) takes
+  On create, `event_cmd_commit` (`vendor/fossil-src-2.28/src/event.c:583`) takes
   no id parameter and always generates one: `zId = randomblob(20)` → a 40-char
   lowercase-hex id (`event.c:595`), written verbatim as the `E <etime> <id>` card
   and the `sym-<id>` tag. The `fossil wiki create --technote` CLI only sets the

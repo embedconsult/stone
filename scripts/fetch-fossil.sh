@@ -2,7 +2,7 @@
 #
 # fetch-fossil.sh — download and unpack the pinned Fossil source tree.
 #
-# Single purpose: place a clean Fossil 2.26 source tree under vendor/.
+# Single purpose: place a clean Fossil 2.28 source tree under vendor/.
 #
 # Skips re-extracting if ${SRC_DIR} already exists, since the version is
 # pinned in the path -- a version bump gets a new SRC_DIR automatically, so an
@@ -12,11 +12,11 @@
 #
 set -euo pipefail
 
-FOSSIL_VERSION="2.26"
+FOSSIL_VERSION="2.28"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VENDOR_DIR="${REPO_ROOT}/vendor"
 SRC_DIR="${VENDOR_DIR}/fossil-src-${FOSSIL_VERSION}"
-TARBALL="${VENDOR_DIR}/fossil-src.tar.gz"
+TARBALL="${SRC_DIR}.tar.gz"
 URL="https://fossil-scm.org/home/tarball/version-${FOSSIL_VERSION}/fossil-src-${FOSSIL_VERSION}.tar.gz"
 
 if [[ -d "${SRC_DIR}" && -z "${FORCE:-}" ]]; then

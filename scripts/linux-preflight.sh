@@ -116,7 +116,7 @@ fi
 echo ""
 echo "=== Build sequence (once preflight passes) ==="
 echo "  1.  scripts/fetch-libressl.sh"
-echo "  2.  scripts/fetch-fossil.sh          (already have vendor/fossil-src.tar.gz)"
+echo "  2.  scripts/fetch-fossil.sh"
 echo "  3.  scripts/gen-fossil-sources.sh    (generates bld/*_.c on the Linux host)"
 echo "  4.  IOS_SDK_PATH=... scripts/linux-build-libressl.sh"
 echo "  5.  IOS_SDK_PATH=... scripts/linux-build-fossil.sh"

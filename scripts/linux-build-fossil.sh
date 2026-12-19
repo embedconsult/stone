@@ -25,7 +25,7 @@
 #
 set -euo pipefail
 
-FOSSIL_VERSION="2.26"
+FOSSIL_VERSION="2.28"
 IOS_MIN="17.0"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="${REPO_ROOT}/vendor/fossil-src-${FOSSIL_VERSION}"
@@ -34,7 +34,7 @@ OUT="${REPO_ROOT}/ios/Frameworks"
 WORK="${REPO_ROOT}/build/fossil-ios"
 FW="${OUT}/FossilCore.xcframework"
 
-if [[ -z "${FORCE:-}" && -f "${FW}/ios-arm64/libfossil.a" ]]; then
+if [[ -z "${FORCE:-}" && -f "${FW}/ios-arm64/libfossil.a" && -f "${FW}/.stone-fossil-${FOSSIL_VERSION}" ]]; then
   echo "FossilCore.xcframework (ios-arm64) already built at ${FW}; skipping (set FORCE=1 to rebuild)"
   exit 0
 fi
@@ -207,4 +207,5 @@ cat > "${FW}/Info.plist" <<'PLIST'
 PLIST
 
 echo "Built ${FW}  (ios-arm64 device slice)"
+touch "${FW}/.stone-fossil-${FOSSIL_VERSION}"
 echo "Run scripts/build-fossil-xcframework.sh on Mac to add the simulator slice."

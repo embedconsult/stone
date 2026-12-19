@@ -1,4 +1,4 @@
-StoneFossil in-process serving patch (Fossil 2.26)
+StoneFossil in-process serving patch (Fossil 2.28)
 ==================================================
 
 Fossil is designed as one process per HTTP request: it serves a request and
@@ -105,6 +105,10 @@ through cgi_handle_http_request() at all:
                  and bumps builtinGeneration; each of those functions
                  clears its own statics when the generation has moved.
 
+Fossil 2.28 also caches the main branch, anonymous cookie lifetime and
+timeline leaf setting per invocation, plus robot proof, verdict and
+restriction list per HTTP request. Reset these at the same entry points.
+
 Scope is deliberately minimal: only request- and invocation-scoped statics are
 reset, and only the SQLite global-config init is made idempotent. Other
 process-scoped one-time initialization (SQL function registration, table
@@ -114,7 +118,7 @@ loudly if it no longer applies cleanly.
 
 --- a/src/main.c
 +++ b/src/main.c
-@@ -604,10 +604,18 @@
+@@ -632,10 +632,18 @@
    return zCode;
  }
  
@@ -133,7 +137,7 @@ loudly if it no longer applies cleanly.
  #ifdef __APPLE__
    /* Disable the file alias warning on apple products because Time Machine
    ** creates lots of aliases and the warnings alarm people. */
-@@ -735,9 +743,28 @@
+@@ -763,9 +771,32 @@
                   sqlite3_libversion());
    }
  
@@ -161,17 +165,19 @@ loudly if it no longer applies cleanly.
 +  db_reset_delete_on_fail(); /* STONE: see src/db.c. */
 +  ticket_reset_field_cache(); /* STONE: see src/tkt.c. */
 +  builtin_reset_state(); /* STONE: see src/builtin.c. */
++  /* STONE: Repository settings can change between any two commands. */
++  branch_reset_state();
++  login_reset_lifespan();
++  timeline_reset_mark_leaves();
    g.now = time(0);
    g.httpHeader = empty_blob;
  #ifdef FOSSIL_ENABLE_JSON
 --- a/src/cgi.c
 +++ b/src/cgi.c
-@@ -801,6 +801,34 @@
-   char cTag;                /* Tag on query parameters */
-   char isFetched;           /* 1 if the var is requested via P/PD() */
+@@ -807,6 +807,34 @@
  } *aParamQP;             /* An array of all parameters and cookies */
-+
-+/*
+ 
+ /*
 +** STONE: Reset all request-scoped CGI static state to its initial values.
 +**
 +** Fossil normally serves one HTTP request per process, so this file-scope
@@ -189,7 +195,7 @@ loudly if it no longer applies cleanly.
 +  blob_reset(&cgiContent[1]);
 +  pContent = &cgiContent[0];
 +  blob_reset(&extraHeader);
-+  zContentType = "text/html";
++  zReplyMimeType = "text/html";
 +  zReplyStatus = "OK";
 +  iReplyStatus = 200;
 +  rangeStart = 0;
@@ -198,10 +204,12 @@ loudly if it no longer applies cleanly.
 +  sortQP = 0;
 +  seqQP = 0;
 +}
- 
- /*
++
++/*
  ** Add another query parameter or cookie to the parameter set.
-@@ -2125,6 +2153,12 @@
+ ** zName is the name of the query parameter or cookie and zValue
+ ** is its fully decoded value.
+@@ -2175,6 +2203,13 @@
    int i;
    const char *zScheme = "http";
    char zLine[2000];     /* A single line of input. */
@@ -211,17 +219,16 @@ loudly if it no longer applies cleanly.
 +  etag_reset_state();   /* STONE: ditto for the ETag subsystem. */
 +  cookie_reset_state(); /* STONE: ditto for the display-preferences cookie. */
 +  style_reset_state();  /* STONE: ditto for page-rendering (submenu/header). */
++  robot_reset_state();  /* STONE: new client and repository policy. */
    g.fullHttpReply = 1;
    g.zReqType = "HTTP";
-   if( cgi_fgets(zLine, sizeof(zLine))==0 ){
+ 
 --- a/src/etag.c
 +++ b/src/etag.c
-@@ -72,6 +72,22 @@
- static int iMaxAge = 0;     /* The max-age parameter in the reply */
- static sqlite3_int64 iEtagMtime = 0;  /* Last-Modified time */
+@@ -74,6 +74,22 @@
  static int etagCancelled = 0;         /* Never send an etag */
-+
-+/*
+ 
+ /*
 +** STONE: Reset request-scoped ETag state to its initial values.
 +**
 +** etag_check() asserts zETag[0]==0 ("only call this routine once!"), which
@@ -236,9 +243,11 @@ loudly if it no longer applies cleanly.
 +  iEtagMtime = 0;
 +  etagCancelled = 0;
 +}
- 
- /*
++
++/*
  ** Return a hash that changes every time the Fossil source code is
+ ** rebuilt.
+ **
 --- a/src/cookies.c
 +++ b/src/cookies.c
 @@ -80,6 +80,21 @@
@@ -302,7 +311,7 @@ loudly if it no longer applies cleanly.
  ** Set the desired $current_page to something other than g.zPath
  */
  void style_set_current_page(const char *zFormat, ...){
-@@ -717,7 +747,7 @@
+@@ -721,7 +751,7 @@
  ** first of those which is defined.
  */
  const char *style_get_mainmenu(){
@@ -311,7 +320,7 @@ loudly if it no longer applies cleanly.
    if(!zMenu){
      if(g.zMainMenuFile){
        Blob b = empty_blob;
-@@ -728,6 +758,7 @@
+@@ -732,6 +762,7 @@
      }
    }
    return zMenu;
@@ -323,7 +332,7 @@ loudly if it no longer applies cleanly.
 +++ b/src/manifest.c
 @@ -432,6 +432,31 @@
  }
-
+ 
  /*
 +** STONE: Reset invocation-scoped manifest-crosslink state to its initial
 +** values.
@@ -355,9 +364,9 @@ loudly if it no longer applies cleanly.
  ** Manifest object is freed.  Zeros are inserted into the blob
 --- a/src/db.c
 +++ b/src/db.c
-@@ -188,6 +188,32 @@
+@@ -198,6 +198,32 @@
  }
-
+ 
  /*
 +** STONE: Reset the delete-on-failure registry to its initial state.
 +**
@@ -520,3 +529,103 @@ loudly if it no longer applies cleanly.
  
    if(JS_BUNDLED == builtin_get_js_delivery_mode()){
      if(!bundled){
+--- a/src/branch.c
++++ b/src/branch.c
+@@ -21,6 +21,13 @@
+ #include "branch.h"
+ #include <assert.h>
+ 
++/* STONE: The main branch belongs to one repository, including CLI calls. */
++static char *stoneMainBranch = 0;
++void branch_reset_state(void){
++  fossil_free(stoneMainBranch);
++  stoneMainBranch = 0;
++}
++
+ /*
+ ** Return the name of the main branch.  Cache the result.
+ **
+@@ -28,9 +35,8 @@
+ ** value (historically, and as of 2025-10-28: "trunk") if not set.
+ */
+ const char *db_main_branch(void){
+-  static char *zMainBranch = 0;
+-  if( zMainBranch==0 ) zMainBranch = db_get("main-branch", 0);
+-  return zMainBranch;
++  if( stoneMainBranch==0 ) stoneMainBranch = db_get("main-branch", 0);
++  return stoneMainBranch;
+ }
+ 
+ /*
+--- a/src/login.c
++++ b/src/login.c
+@@ -354,11 +354,16 @@
+ */
+ #define ANONYMOUS_COOKIE_LIFESPAN (8*60)
+ 
++/* STONE: Re-read the repository cookie policy on each invocation. */
++static int lifespan = -1;
++void login_reset_lifespan(void){
++  lifespan = -1;
++}
++
+ /*
+ ** Return the lifetime of an anonymous cookie, in minutes.
+ */
+ int anon_cookie_lifespan(void){
+-  static int lifespan = -1;
+   if( lifespan<0 ){
+     lifespan = db_get_int("anon-cookie-lifespan", ANONYMOUS_COOKIE_LIFESPAN);
+     if( lifespan<0 ) lifespan = 0;
+--- a/src/timeline.c
++++ b/src/timeline.c
+@@ -173,6 +173,11 @@
+   }
+ }
+ 
++/* STONE: Cache the leaf display setting only within this invocation. */
++static int markLeaves = -1;
++void timeline_reset_mark_leaves(void){
++  markLeaves = -1;
++}
+ 
+ /*
+ ** This routine generates the default "extra" text after the description
+@@ -205,7 +210,6 @@
+   if( (tmFlags & TIMELINE_CLASSIC)==0 ){
+     if( zType[0]=='c' ){
+       const char *zPrefix = 0;
+-      static int markLeaves = -1;
+       if( markLeaves<0 ){
+         markLeaves = db_get_int("timeline-mark-leaves",1);
+         if( markLeaves<0 ) markLeaves = 1;
+--- a/src/robot.c
++++ b/src/robot.c
+@@ -40,6 +40,15 @@
+   unsigned int resultCache;  /* 0: unknown.  1: human  2: might-be-robot */
+ } robot = { 0, 0, 0 };
+ 
++/* STONE: Proof and verdict depend on the client and time. The restriction
++** list belongs to the current repository. */
++static char *zGlob = 0;
++void robot_reset_state(void){
++  memset(&robot, 0, sizeof(robot));
++  fossil_free(zGlob);
++  zGlob = 0;
++}
++
+ /*
+ ** Allowed values for robot.resultCache.
+ **
+@@ -335,10 +344,9 @@
+ ** A zTag of "*" matches anything.
+ */
+ static int robot_restrict_has_tag(const char *zTag){
+-  static const char *zGlob = 0;
+   if( zGlob==0 ){
+     zGlob = db_get("robot-restrict",robot_restrict_default());
+-    if( zGlob==0 ) zGlob = "";
++    if( zGlob==0 ) return 0;
+   }
+   if( zGlob[0]==0 || fossil_strcmp(zGlob, "off")==0 ){
+     return 0;

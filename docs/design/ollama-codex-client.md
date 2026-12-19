@@ -12,7 +12,7 @@ This is a deliberate **v1 = remote-execution** choice. Local code-editing tools 
 
 ## What Stone already has (survey, 2026-07-07)
 
-- **Embedded Fossil 2.26**, `fossil_main()` made re-entrant via `scripts/fossil-inprocess.patch`; a loopback HTTP server (`FossilBridge/StoneFossil.c`) runs `fossil http <repo> --localauth` per request, and a `WKWebView` (`RepoWebView.swift`) loads `http://localhost:<port>/`. Full clones supported (`RepoStore.swift`).
+- **Embedded Fossil 2.28**, `fossil_main()` made re-entrant via `scripts/fossil-inprocess.patch`; a loopback HTTP server (`FossilBridge/StoneFossil.c`) runs `fossil http <repo> --localauth` per request, and a `WKWebView` (`RepoWebView.swift`) loads `http://localhost:<port>/`. Full clones supported (`RepoStore.swift`).
 - **Auth foundation:** `CredentialStore` stores the clone password in Keychain (per repo UUID); username rides in the remote URL. `RemoteSession.swift` already implements Fossil `/login` (POST u/p → captures the `fossil-*` cookie) for remote `/ext/agent` endpoints — **built, not yet wired to UI**.
 - **No fork/exec on iOS** → the CGI analogue is an **in-process `/hook/<name>` handler registry** (Option B), not a subprocess. This is the mechanism for a "CGI-BIN mobile agent."
 - **Read-only browsing** = render Fossil's own server HTML unchanged (anti-drift). Multi-repo list exists; **Sessions/thread UI does not** (agent-client-scoping Gap 2).
