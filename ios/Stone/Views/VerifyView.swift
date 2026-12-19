@@ -818,7 +818,7 @@ struct VerifyView: View {
 
             """#
             try Data(journal.utf8).write(to: leftover, options: .atomic)
-            HostCache.loadLeftovers(from: leftover)
+            HostCache.loadLeftovers(from: leftover, log: false)
             let status = HostCache.status(bad)
             let emptied = try Data(contentsOf: leftover).isEmpty
             cutShort = emptied && HostCache.status(good)["state"] as? String == "absent"
