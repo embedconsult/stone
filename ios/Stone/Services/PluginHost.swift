@@ -1378,12 +1378,12 @@ enum HostCache {
         }
         guard !data.isEmpty else { return }
         let decoder = JSONDecoder()
-        var entries: [String: (kind: String, size: Int64, url: String)] = [:]
+        var entries: [String: (kind: String, size: Int64, url: String, order: Int)] = [:]
         var skipped = 0
         // Split bytes so even a torn UTF-8 character affects only its own line.
         var lines: [Data] = data.split(separator: 0x0a, omittingEmptySubsequences: false)
         if data.last == 0x0a { lines.removeLast() }
-        for line in lines {
+        for (order, line) in lines.enumerated() {
             guard let entry = try? decoder.decode(JournalEntry.self, from: line) else {
                 skipped += 1
                 continue
@@ -1392,7 +1392,7 @@ enum HostCache {
                 entries[entry.key] = nil
             } else if entry.op == "+", let kind = entry.kind, kind == "get" || kind == "add",
                       let size = entry.size, let url = entry.url {
-                entries[entry.key] = (kind, size, url)
+                entries[entry.key] = (kind, size, url, order)
             } else {
                 skipped += 1
             }
@@ -1411,7 +1411,15 @@ enum HostCache {
                 trimAdds()
             default: continue
             }
-            HangLog.appFault("cache \(entry.kind) cut short", "The host cache didn't finish \(entry.url): \(message)")
+        }
+        let leftovers = entries.values.sorted { $0.order < $1.order }
+        for kind in ["get", "add"] {
+            let urls = leftovers.compactMap { $0.kind == kind ? $0.url : nil }
+            guard !urls.isEmpty else { continue }
+            let sample = urls.prefix(5).joined(separator: ", ")
+            let more = urls.count > 5 ? " and \(urls.count - 5) more" : ""
+            HangLog.appFault("cache \(kind) cut short",
+                             "The host cache didn't finish \(urls.count) \(kind)s: Stone closed before finishing them. \(sample)\(more)")
         }
         do { try Data().write(to: file) }
         catch { HangLog.appFault("cache in-flight write failed", String(describing: error)) }
