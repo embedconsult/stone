@@ -485,7 +485,7 @@ enum PluginHost {
     /// counts as sql, Stone's reader); -R, "--" and every unlisted option
     /// are refused anywhere, since Fossil reads an option wherever it
     /// stands and the first one wins over Stone's own -R and -U; -U and
-    /// --user are taken only with the login Stone signs with anyway.
+    /// --user too, since Stone signs with the app's login itself.
     static func check(_ args: [String], login: String) -> Result<Allowed, AppRefusal> {
         func no(_ why: String) -> Result<Allowed, AppRefusal> { .failure(AppRefusal(why: why)) }
         guard let first = args.first else { return no("Name a Fossil command.") }
@@ -514,11 +514,11 @@ enum PluginHost {
                 }
                 continue
             }
+            // Stone appends -U itself, and Fossil refuses a second -U
+            // ("unrecognized command-line option", 2.26 and 2.28), so an
+            // app's own always failed (wasm-runtime's W.27 report).
             if arg == "-U" || arg == "--user" {
-                guard rest.next() == login else {
-                    return no("Stone signs an app's Fossil commands as \(login); \(arg) can't name another login.")
-                }
-                continue
+                return no("Stone signs an app's Fossil commands as \(login) itself; leave out \(arg).")
             }
             return no("Stone doesn't let an app pass \(arg) to fossil \(key).")
         }
