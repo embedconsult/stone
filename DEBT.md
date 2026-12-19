@@ -26,7 +26,8 @@ One line per gap: what it is, why it's there, and the review or post that found 
 
 ## Review and proof (§3, §4)
 
-- Recent trunk slices were reviewed by me, the session that briefed Codex, which §3 doesn't count as independent: 7e0ffde2f6 (-U refusal), 7ff5e29789 and c8425985584f (cache cut-short). wasm-runtime read the PluginHost.swift ones while porting them, but no reviewer passed them before trunk. Found reading How we build, Dec 19. §3
+- Reviewed only by their author: 7e0ffde2f6 (-U refusal), 7ff5e29789 and c8425985584f (cache cut-short). Codex wrote them from my briefs, so my review is the author's helper's (§3). wasm-runtime, the reviewer for Stone slices from Dec 19 (The One Place), looks at them after Fossil 2.28. §3
+- The Fossil source tarball is pinned by version URL only: scripts/fetch-fossil.sh checks no SHA-256 (on trunk, 2.26, and on the 2.28 branch). Found gathering pins for wasm-runtime's 2.28 review, Dec 19. §4
 - The Fossil 2.28 branch (36a7a99bbb) is untested on iOS and over TLS; the Linux crosslink suite doesn't use TLS. Its own check-in says so. §4
 - Stone's git mirror export hook lacks --nocgi, so after an extension page, Fossil can skip a check-in in the export (OCX dev c56631965b, Dec 14). Re-register waits on OCX after a stable week. §4
 - No reproducible-build check for the iOS archive: Xcode Cloud builds Fossil from the tarball each run, and nothing compares the bytes between runs. §4
