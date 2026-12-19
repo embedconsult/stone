@@ -1279,6 +1279,7 @@ enum JSONScan {
 ///   the exact size and the SHA3-256 match. Adds the caller's reference.
 /// - status {sha3}: {state, received, size, message}, state cached |
 ///   fetching | failed | absent.
+///   On next use, Stone logs interrupted gets and adds as failures without restarting them.
 /// - read {sha3, offset, length <= 1 MiB}: verified bytes as base64, short
 ///   at EOF; not_cached otherwise.
 /// - drop {sha3}: releases the caller's reference; the file goes with the
@@ -1312,7 +1313,109 @@ enum HostCache {
     /// trigger fetches?"
     static let readGrants: [String: Set<String>] = ["airport-game": ["media"]]
 
-    private static let lock = NSLock()
+    private struct JournalEntry: Codable {
+        let op: String
+        let key: String
+        var kind: String?
+        var size: Int64?
+        var url: String?
+    }
+
+    private static let inFlightFile = directory.appendingPathComponent("in-flight.log")
+    private static var journal: FileHandle?
+    private static let lock: NSLock = {
+        // Static initialization finishes before any caller can take the lock.
+        readLeftovers(from: inFlightFile)
+        return NSLock()
+    }()
+
+    // Under the lock. Get keys are hashes and add keys always contain a newline.
+    private static func inFlightAdd(_ kind: String, _ key: String, _ size: Int64, _ url: String) {
+        appendInFlight(JournalEntry(op: "+", key: key, kind: kind, size: size, url: url))
+    }
+
+    private static func inFlightRemove(_ key: String) {
+        appendInFlight(JournalEntry(op: "-", key: key))
+    }
+
+    private static func appendInFlight(_ entry: JournalEntry) {
+        do {
+            var line = try JSONEncoder().encode(entry)
+            line.append(0x0a)
+            let handle: FileHandle
+            if let journal {
+                handle = journal
+            } else {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                if !FileManager.default.fileExists(atPath: inFlightFile.path) {
+                    try Data().write(to: inFlightFile, options: .withoutOverwriting)
+                }
+                handle = try FileHandle(forWritingTo: inFlightFile)
+                try handle.seekToEnd()
+                journal = handle
+            }
+            try handle.write(contentsOf: line)
+        } catch {
+            HangLog.appFault("cache in-flight write failed", String(describing: error))
+        }
+    }
+
+    static func loadLeftovers(from file: URL) {
+        lock.lock()
+        defer { lock.unlock() }
+        readLeftovers(from: file)
+    }
+
+    private static func readLeftovers(from file: URL) {
+        let data: Data
+        do {
+            data = try Data(contentsOf: file)
+        } catch CocoaError.fileReadNoSuchFile {
+            return
+        } catch {
+            HangLog.appFault("cache in-flight read failed", String(describing: error))
+            return
+        }
+        guard !data.isEmpty else { return }
+        let decoder = JSONDecoder()
+        var entries: [String: (kind: String, size: Int64, url: String)] = [:]
+        var skipped = 0
+        // Split bytes so even a torn UTF-8 character affects only its own line.
+        var lines: [Data] = data.split(separator: 0x0a, omittingEmptySubsequences: false)
+        if data.last == 0x0a { lines.removeLast() }
+        for line in lines {
+            guard let entry = try? decoder.decode(JournalEntry.self, from: line) else {
+                skipped += 1
+                continue
+            }
+            if entry.op == "-" {
+                entries[entry.key] = nil
+            } else if entry.op == "+", let kind = entry.kind, kind == "get" || kind == "add",
+                      let size = entry.size, let url = entry.url {
+                entries[entry.key] = (kind, size, url)
+            } else {
+                skipped += 1
+            }
+        }
+        if skipped > 0 {
+            HangLog.appFault("cache in-flight read failed", "Skipped \(skipped) malformed journal lines")
+        }
+        let message = "Stone closed before finishing it"
+        for (key, entry) in entries {
+            switch entry.kind {
+            case "get":
+                if failed.count >= failureLimit, let oldest = failed.keys.first { failed[oldest] = nil }
+                failed[key] = (message, entry.size)
+            case "add":
+                addFailed[key] = (message, Date())
+                trimAdds()
+            default: continue
+            }
+            HangLog.appFault("cache \(entry.kind) cut short", "The host cache didn't finish \(entry.url): \(message)")
+        }
+        do { try Data().write(to: file) }
+        catch { HangLog.appFault("cache in-flight write failed", String(describing: error)) }
+    }
     private static var tasks: [String: (task: URLSessionDownloadTask, size: Int64, watch: NSKeyValueObservation)] = [:]
     private static var failed: [String: (message: String, size: Int64)] = [:]
     /// At most this many transfers (gets and adds) run at once; the rest
@@ -1560,6 +1663,7 @@ enum HostCache {
             guard let current = tasks[sha3], current.task.taskIdentifier == mine else { return }
             current.watch.invalidate()
             tasks[sha3] = nil
+            defer { inFlightRemove(sha3) }
             var why = outcome
             if current.task.countOfBytesReceived > size { why = "it sent more than \(size) bytes" }
             if why == nil {
@@ -1580,6 +1684,7 @@ enum HostCache {
         tasks[sha3] = (task, size, watch)
         failed[sha3] = nil
         addRef(app, sha3)
+        inFlightAdd("get", sha3, size, text)
         enqueue(task)
         return ["state": "fetching", "received": 0, "size": size]
     }
@@ -1618,6 +1723,7 @@ enum HostCache {
         defer { lock.unlock() }
         let key = app + "\n" + text
         if let running = adds.removeValue(forKey: key) {
+            inFlightRemove(key)
             running.watch.invalidate()
             running.task.cancel()
         }
@@ -1686,6 +1792,7 @@ enum HostCache {
             guard let current = adds[key], current.task.taskIdentifier == mine else { return }
             current.watch.invalidate()
             adds[key] = nil
+            defer { inFlightRemove(key) }
             if current.task.countOfBytesReceived > limit { why = "it sent more than \(limit) bytes" }
             if why == nil {
                 why = self.size(digest) != nil ? nil : publish(digest, location)
@@ -1705,6 +1812,7 @@ enum HostCache {
             if observed.countOfBytesReceived > limit { observed.cancel() }
         }
         adds[key] = (task, limit, reserve, watch)
+        inFlightAdd("add", key, limit, text)
         enqueue(task)
         return ["state": "fetching", "received": 0, "size": NSNull()]
     }
@@ -1788,6 +1896,7 @@ enum HostCache {
         try? FileManager.default.removeItem(at: ref(app, sha3))
         if holders(sha3).isEmpty {
             if let fetching = tasks.removeValue(forKey: sha3) {
+                inFlightRemove(sha3)
                 fetching.watch.invalidate()
                 fetching.task.cancel()
             }
