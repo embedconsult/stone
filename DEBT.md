@@ -1,0 +1,32 @@
+# Stone: known gaps
+
+One line per gap: what it is, why it's there, and the review or post that found it. Sections follow [How we build](https://ollama.openbeagle.org/ocx-console/wiki?name=How+we+build). Every few slices, one slice pays down the oldest or riskiest line (Paying down debt).
+
+## App read filter (ios/FossilBridge/StoneFossil.c, the "Known gaps" comment)
+
+- References from visible rows to hidden artifacts stay readable (mlink.fid and pid, plink.pid, tagxref.srcid and value, event.ecomment, forumpost.fprev and froot). Reason: they give a rid or copied text, not the artifact; parsimony, and the app is one Jason chose to pin (The One Place, Dec 15).
+- ticket and chat are readable whole, so a pending ticket edit on a --private clone can set fields an app sees. Same reason as above (The One Place, Dec 15).
+- A bare count(*) or EXISTS over a real table counts hidden rows, and so can sqlite_stat1. Reason: SQLite doesn't always ask the authorizer when no column is read (The One Place, Dec 15).
+- Names are matched only in Fossil's lower-case spelling. Same reason (The One Place, Dec 15).
+- A filter view has no rowid of its own, and content() of a visible artifact whose delta base was shunned after the last rebuild is NULL. Same reason (The One Place, Dec 15).
+- If a forum post's newest revision is hidden, the app sees the previous revision as the newest. Reason: rare on a phone clone; asked for by social-badge.
+- filename is readable whole, so a file name used only on a private branch shows (a name, not content). Found by wasm-runtime's W.25d review; listed in trunk 9dc0d301f6.
+- main.sqlite_schema is readable: the tables' shape, no rows. Found by wasm-runtime's W.25d review; listed in trunk 9dc0d301f6.
+
+## Host cache (ios/Stone/Services/PluginHost.swift, enum HostCache)
+
+- The cache's fetch checks the address as written, not the address a name resolves to, so a public name that resolves to a private address is fetched. Reason: Stone's fetch doesn't either; see the comment on allowed().
+- Budgets (512 MiB a file, 16 GiB in all) aren't pinned with OCX yet. Reason: waits on the cache contract's migration (wasm-host.md). §2
+- An app that re-gets a broken file starts a new download each time. Each failure is logged, but HangLog.appFault keeps one entry per key a minute and 30 a launch. Found checking for a retry loop for The One Place, Dec 19 (trunk c8425985584f). §5
+
+## Settings and scripts (§6)
+
+- Apps get STONE_UV_SYNC and STONE_UV_SYNC_REFUSED as environment variables (PluginHost.swift, RepoStore.swift). Reason: the uv-sync opt-in (a235d45e9f) predates the rule; it should become an explicit host-call answer. §6
+- 24 committed .sh files: scripts/*.sh and ios/ci_scripts/*.sh. Reason: Xcode Cloud runs ios/ci_scripts/ci_post_clone.sh and ci_post_xcodebuild.sh by those names, so those two stay as thin callers; the rest predate the Crystal rule and should become Crystal, like scripts/linux-crosslink-test.cr. §6
+
+## Review and proof (§3, §4)
+
+- Recent trunk slices were reviewed by me, the session that briefed Codex, which §3 doesn't count as independent: 7e0ffde2f6 (-U refusal), 7ff5e29789 and c8425985584f (cache cut-short). wasm-runtime read the PluginHost.swift ones while porting them, but no reviewer passed them before trunk. Found reading How we build, Dec 19. §3
+- The Fossil 2.28 branch (36a7a99bbb) is untested on iOS and over TLS; the Linux crosslink suite doesn't use TLS. Its own check-in says so. §4
+- Stone's git mirror export hook lacks --nocgi, so after an extension page, Fossil can skip a check-in in the export (OCX dev c56631965b, Dec 14). Re-register waits on OCX after a stable week. §4
+- No reproducible-build check for the iOS archive: Xcode Cloud builds Fossil from the tarball each run, and nothing compares the bytes between runs. §4
