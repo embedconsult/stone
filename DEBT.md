@@ -26,7 +26,30 @@ One line per gap: what it is, why it's there, and the review or post that found 
 
 ## Review and proof (§3, §4)
 
-- Recent trunk slices were reviewed by me, the session that briefed Codex, which §3 doesn't count as independent: 7e0ffde2f6 (-U refusal), 7ff5e29789 and c8425985584f (cache cut-short). wasm-runtime read the PluginHost.swift ones while porting them, but no reviewer passed them before trunk. Found reading How we build, Dec 19. §3
+- Paid Dec 19: 7e0ffde2f6, 7ff5e29789 and c8425985584f reached trunk reviewed only by their author (§3). wasm-runtime then reviewed all three and passed them; its findings are listed below. §3
+- The Fossil source tarball is pinned by version URL only: scripts/fetch-fossil.sh checks no SHA-256 (on trunk, 2.26, and on the 2.28 branch). Found gathering pins for wasm-runtime's 2.28 review, Dec 19. §4
 - The Fossil 2.28 branch (36a7a99bbb) is untested on iOS and over TLS; the Linux crosslink suite doesn't use TLS. Its own check-in says so. §4
 - Stone's git mirror export hook lacks --nocgi, so after an extension page, Fossil can skip a check-in in the export (OCX dev c56631965b, Dec 14). Re-register waits on OCX after a stable week. §4
 - No reproducible-build check for the iOS archive: Xcode Cloud builds Fossil from the tarball each run, and nothing compares the bytes between runs. §4
+
+## Found in wasm-runtime's Fossil 2.28 review (Dec 19)
+
+- An app's `fossil sql` doesn't match the shell in five cases: quote and json modes print a BLOB (x'00ff10', x'') as '' or "", and list mode passes CR and BEL raw where the shell shows ^M and ^G. These predate 2.28 (2.27's shell shows the same). wasm-runtime's probe.cr (84 cases) is the failing test. §2
+- g.syncInfo.zLoginCard is copied in cgi.c and freed only by page_xfer, so a request carrying the login-card header to any other page leaks that short string at the next fossil_main. It's a leak, not stale state. §5
+- Every fetch and build script takes FORCE=1 from the environment to redo its work (fetch-fossil, fetch-wamr, fetch-libressl, gen-fossil-sources, linux-build-fossil, build-libressl-ios). It should be an explicit argument. §6
+- The fetch scripts call curl with --retry 3 (fetch-fossil, fetch-wamr, fetch-libressl, fetch-cacert): a retry nothing reports. §5
+
+## Found in the Console review (The One Place, Dec 19)
+
+- The app's own-page check (PluginView.swift, ownPage) trusts the scheme alone. That assumes WebKit never shares a custom-scheme handler between web view configurations: Apple's WKWebViewConfiguration.setURLSchemeHandler documents handlers as per configuration, and Stone registers one per app view. This hasn't been tested on a device. §4
+
+## Found in wasm-runtime's review of 7e0ffde2f6, 7ff5e29789 and c8425985584f (Dec 19)
+
+- 7e0ffde2f6's check-in comment says no pinned app passes -U to fossil. That's wrong: the Console's Fossil#name (src/console/fossil.cr, at 56c044c48597) passes --user to `fossil tag add|cancel`, which is the /rename crash. It failed before the change too, since Fossil refuses a second -U. Console Dev is fixing it on stone-rename. A check-in comment can't be corrected in place, so this line is the correction. §4
+- The cut-short journal (StoneCache/in-flight.log) is emptied only at the next launch, so a session's lines stay until Stone restarts: about 1 MB after Media's Download all (about 2,900 gets). §6
+
+## Found in wasm-runtime's reviews of cache-review-fixes and app-data-store (Dec 19)
+
+- A published add killed before its "-" still reports "Stone closed before finishing it" at the next launch: the journal's add line has no digest, and added[key] lived in memory. It costs one false report and one repeat download (the next add downloads again, then finds the digest cached). Recording the digest on publish would close it. Found by wasm-runtime's review of d798ed1054, Dec 19. §5
+- What apps stored in WebKit's shared default data store before app-data-store (7a6cb25605) stays on the phone, unread by any app. Deleting it is Jason's call. §5
+- Each app's own data store (WKWebsiteDataStore(forIdentifier:), app-data-store) isn't removed when the app is unpinned, so its browser storage stays on the phone. §5
