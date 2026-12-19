@@ -31,3 +31,10 @@ One line per gap: what it is, why it's there, and the review or post that found 
 - The Fossil 2.28 branch (36a7a99bbb) is untested on iOS and over TLS; the Linux crosslink suite doesn't use TLS. Its own check-in says so. §4
 - Stone's git mirror export hook lacks --nocgi, so after an extension page, Fossil can skip a check-in in the export (OCX dev c56631965b, Dec 14). Re-register waits on OCX after a stable week. §4
 - No reproducible-build check for the iOS archive: Xcode Cloud builds Fossil from the tarball each run, and nothing compares the bytes between runs. §4
+
+## Found in wasm-runtime's Fossil 2.28 review (Dec 19)
+
+- An app's `fossil sql` doesn't match the shell in five cases: quote and json modes print a BLOB (x'00ff10', x'') as '' or "", and list mode passes CR and BEL raw where the shell shows ^M and ^G. These predate 2.28 (2.27's shell shows the same). wasm-runtime's probe.cr (84 cases) is the failing test. §2
+- g.syncInfo.zLoginCard is copied in cgi.c and freed only by page_xfer, so a request carrying the login-card header to any other page leaks that short string at the next fossil_main. It's a leak, not stale state. §5
+- Every fetch and build script takes FORCE=1 from the environment to redo its work (fetch-fossil, fetch-wamr, fetch-libressl, gen-fossil-sources, linux-build-fossil, build-libressl-ios). It should be an explicit argument. §6
+- The fetch scripts call curl with --retry 3 (fetch-fossil, fetch-wamr, fetch-libressl, fetch-cacert): a retry nothing reports. §5
