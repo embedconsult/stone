@@ -683,7 +683,7 @@ struct VerifyView: View {
             // Hold one reply while the root is public, then hold the root
             // and try both it and the reply that stayed public.
             for hash in [second, first] {
-                let tag = FossilEngine.shared.runNow(["tag", "add", "--raw", "private", hash, "-R", path])
+                let tag = FossilEngine.shared.runNow(["tag", "add", "--raw", "private", hash, "-R", path, "-U", place.login])
                 guard tag.succeeded else { return ("tag private \(hash): \(tag.exitCode) \(tag.output)", false) }
                 let held = FossilQuery.rows(path, """
                     SELECT uuid FROM blob JOIN private USING(rid)
