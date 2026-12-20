@@ -27,6 +27,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <time.h>
 #include <zlib.h>
 
 /* Fossil's own bundled SQLite (extsrc/sqlite3.c, compiled into this same
@@ -40,8 +41,72 @@
 extern int fossil_main(int argc, char **argv);
 
 /* One lock guards every entry into Fossil (global state + single-threaded
- * SQLite). It is recursive only conceptually: we never re-enter under it. */
-static pthread_mutex_t g_fossil_lock = PTHREAD_MUTEX_INITIALIZER;
+ * SQLite). It is recursive so a writer can hold it across several commands
+ * (stone_fossil_hold, e.g. a reply's four), which re-enter it on the same
+ * thread. The query functions below never take it. */
+static pthread_mutex_t g_fossil_lock;
+static pthread_once_t lock_once = PTHREAD_ONCE_INIT;
+
+static void init_fossil_lock(void) {
+    pthread_mutexattr_t attr;
+    if (pthread_mutexattr_init(&attr) ||
+        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE) ||
+        pthread_mutex_init(&g_fossil_lock, &attr)) abort();
+    pthread_mutexattr_destroy(&attr);
+}
+
+void stone_fossil_hold(void) {
+    pthread_once(&lock_once, init_fossil_lock);
+    pthread_mutex_lock(&g_fossil_lock);
+}
+
+void stone_fossil_release(void) {
+    pthread_mutex_unlock(&g_fossil_lock);
+}
+
+static pthread_mutex_t holder_lock = PTHREAD_MUTEX_INITIALIZER;
+static char *holder_verb, *holder_repo;
+static double holder_since;
+
+void stone_fossil_current(char **verb, char **repo, double *since) {
+    pthread_mutex_lock(&holder_lock);
+    *verb = holder_verb ? strdup(holder_verb) : NULL;
+    *repo = holder_repo ? strdup(holder_repo) : NULL;
+    *since = holder_since;
+    pthread_mutex_unlock(&holder_lock);
+}
+
+/* Copy before fossil_main rearranges argv. Never record a remote URL.
+ * Each command clears the record when it ends, so between the commands of a
+ * writer's hold it reads empty for a few milliseconds; only a reply waiting
+ * behind a sync shows it, and a sync never waits behind that gap visibly. */
+static void record_holder(int argc, char **argv) {
+    const char *verb = argc > 1 ? argv[1] : NULL;
+    const char *path = NULL;
+    for (int i = 2; i < argc; ++i) {
+        if (i + 1 < argc && strcmp(argv[i], "-R") == 0) {
+            path = argv[i+1];
+            break;
+        }
+        size_t n = strlen(argv[i]);
+        if (n >= 7 && strcmp(argv[i]+n-7, ".fossil") == 0 &&
+            !strstr(argv[i], "://")) path = argv[i];
+    }
+    if (!path && argc > 2 && (!strcmp(verb, "init") || !strcmp(verb, "http")))
+        path = argv[2];
+    if (!path && argc > 3 && !strcmp(verb, "clone")) path = argv[3];
+    if (path && strstr(path, "://")) path = NULL;
+    const char *slash = path ? strrchr(path, '/') : NULL;
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    pthread_mutex_lock(&holder_lock);
+    free(holder_verb);
+    free(holder_repo);
+    holder_verb = verb ? strdup(verb) : NULL;
+    holder_repo = path ? strdup(slash ? slash+1 : path) : NULL;
+    holder_since = verb ? now.tv_sec + now.tv_nsec / 1e9 : 0;
+    pthread_mutex_unlock(&holder_lock);
+}
 
 /* ------------------------------------------------------------------ */
 /* exit() interception                                                 */
@@ -58,7 +123,10 @@ static pthread_mutex_t g_fossil_lock = PTHREAD_MUTEX_INITIALIZER;
  * so the repository is flushed and closed before we unwind. Each fossil_main()
  * begins with memset(&g,0,...), so global state is reset for the next request.
  * The single g_fossil_lock guarantees only one armed call at a time, so a
- * single jmp_buf suffices.
+ * single jmp_buf suffices. The lock is recursive (stone_fossil_hold), so this
+ * stays true only while nothing calls invoke_fossil from inside fossil_main
+ * on the same thread; nothing does, and a callback that did would clobber
+ * this one global.
  */
 static jmp_buf g_exit_jmp;
 static int g_exit_armed = 0;
@@ -154,7 +222,8 @@ static char *stall_watch_end(struct StallWatch *w);
 /* argv here is the FULL vector including "fossil" at index 0. */
 static int invoke_fossil(int argc, char *argv[], char **out_text, int idle_seconds) {
     pthread_once(&g_env_once, stone_init_env);
-    pthread_mutex_lock(&g_fossil_lock);
+    stone_fossil_hold();
+    record_holder(argc, argv);
 
     char *cap_path = NULL;
     int cap_fd = -1;
@@ -212,7 +281,8 @@ static int invoke_fossil(int argc, char *argv[], char **out_text, int idle_secon
     }
     free(stall_note);
 
-    pthread_mutex_unlock(&g_fossil_lock);
+    record_holder(0, NULL);
+    stone_fossil_release();
     return rc;
 }
 
@@ -279,7 +349,7 @@ static ServerState g_server = {.listen_fd = -1, .port = 0, .repo_path = NULL,
  * queued behind it (stone, forum bf03cfb54e). A connect() that never
  * completes is not watched here; the kernel ends it (about 75 s).
  *
- * While sync, pull, push, clone or configuration runs, a thread looks once a
+ * While sync, pull, push, clone, configuration or uv sync runs, a thread looks once a
  * second at each connected TCP socket that the command could own: opened
  * since it began (an fd and local port not seen at the start), to the port
  * of the command's URL, and not one of the loopback server's connections.
@@ -301,7 +371,6 @@ static ServerState g_server = {.listen_fd = -1, .port = 0, .repo_path = NULL,
 #else
 #include <netinet/tcp.h>
 #endif
-#include <time.h>
 
 #define STONE_IDLE_DEFAULT 60
 #define STONE_WATCH_MAX_FD 4096
@@ -475,8 +544,11 @@ static void *stall_watch_main(void *arg) {
 static StallWatch *stall_watch_begin(int argc, char *argv[], int idle_seconds) {
     if (argc < 2 || argv[1] == NULL) return NULL;
     const char *cmd = argv[1];
+    /* uv sync too: it talks to the server under the same lock, and a stalled
+     * one held every later Fossil call, a reply's save included (Dec 20). */
+    const int uv_sync = strcmp(cmd, "uv") == 0 && argc > 2 && argv[2] != NULL && strcmp(argv[2], "sync") == 0;
     if (strcmp(cmd, "sync") != 0 && strcmp(cmd, "pull") != 0 && strcmp(cmd, "push") != 0
-        && strcmp(cmd, "clone") != 0 && strcmp(cmd, "configuration") != 0) return NULL;
+        && strcmp(cmd, "clone") != 0 && strcmp(cmd, "configuration") != 0 && !uv_sync) return NULL;
     StallWatch *w = (StallWatch *)calloc(1, sizeof(StallWatch));
     if (w == NULL) return NULL;
     w->idle_limit = idle_seconds > 0 ? idle_seconds : STONE_IDLE_DEFAULT;

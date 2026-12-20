@@ -32,6 +32,15 @@ struct ConversationView: View {
     /// One line under the reply box saying what happened to the last reply:
     /// sending, sent, or saved here to go out with a later sync (and why).
     @State private var sendStatus: String?
+    private struct Attempt {
+        let fixed: String?
+        let text: String
+        let target: ConversationPost?
+        let latest: ConversationPost
+    }
+    @State private var failedWrite: Attempt?
+    @State private var unsentHash: String?
+    @State private var progress: ReplyProgress?
     @State private var errorText: String?
     @State private var openedLink: OpenedLink?
     /// How many of the latest posts are on screen. A long thread renders
@@ -159,7 +168,15 @@ struct ConversationView: View {
         }
         .safeAreaInset(edge: .bottom) {
             ReplyBox(draft: draft, replyTarget: $replyTarget, login: login, sending: sending,
-                     status: sendStatus, waiting: waitingLine, canSend: !posts.isEmpty,
+                     status: sendStatus, progress: progress,
+                     retryLabel: failedWrite != nil ? "Try again" : (unsentHash != nil ? "Send now" : nil),
+                     retry: {
+                if let failedWrite {
+                    Task { await send(repeating: failedWrite) }
+                } else if let repo, let unsentHash {
+                    Task { await push(repo, hash: unsentHash) }
+                }
+            }, waiting: waitingLine, canSend: !posts.isEmpty,
                      focused: $composerFocused, send: {
                 Task { await send() }
             }, attach: { data, ext, mime in
@@ -397,13 +414,17 @@ struct ConversationView: View {
 
     /// Sends the draft, or `fixed` text (the update button's) as a reply to
     /// the latest post, leaving the draft as it is.
-    private func send(_ fixed: String? = nil) async {
-        guard let repo, let fossilPath, let latest = posts.last else { return }
+    private func send(_ fixed: String? = nil, repeating previous: Attempt? = nil) async {
+        guard !sending, let repo, let fossilPath, let last = previous?.latest ?? posts.last else { return }
+        let attempt = previous ?? Attempt(fixed: fixed, text: fixed ?? draft.text,
+                                          target: fixed == nil ? self.replyTarget : nil, latest: last)
         HangLog.doing("send in \(title)")
         sending = true
-        defer { sending = false }
-        var body = fixed ?? draft.text
-        let replyTarget = fixed == nil ? self.replyTarget : nil
+        failedWrite = nil
+        unsentHash = nil
+        sendStatus = nil
+        var body = attempt.text
+        let replyTarget = attempt.target
         // A reply to an OCX question is a decision on it: the option's
         // words, or your own, in the question's own message shape.
         if let target = replyTarget,
@@ -411,23 +432,40 @@ struct ConversationView: View {
             let note = body.trimmingCharacters(in: .whitespacesAndNewlines)
             if !note.isEmpty { body = question.decision(on: target.hash, note: note) }
         }
+        let tracker = ReplyProgress(title: title, names: Dictionary(
+            store.repos.map { ($0.fileName, $0.name) }, uniquingKeysWith: { first, _ in first }))
+        progress = tracker
         let hash: String
         do {
-            hash = try await ConversationWriter.reply(in: id, to: replyTarget, latest: latest, login: login,
-                                                      body: body, fossilPath: fossilPath)
+            hash = try await ConversationWriter.reply(in: id, to: replyTarget, latest: attempt.latest, login: login,
+                                                      body: body, fossilPath: fossilPath, progress: tracker)
         } catch {
-            errorText = error.localizedDescription
+            progress = nil
+            sending = false
+            sendStatus = error.localizedDescription
+            failedWrite = attempt
             return
         }
-        if fixed == nil {
+        progress = nil
+        if attempt.fixed == nil && draft.text == attempt.text && self.replyTarget?.hash == attempt.target?.hash {
             draft.text = ""
             self.replyTarget = nil
         }
+        sendStatus = "Saved on this phone."
         await reload()
+        sending = false
+        await push(repo, hash: hash)
+    }
+
+    private func push(_ repo: Repo, hash: String) async {
+        guard !sending else { return }
+        sending = true
+        unsentHash = nil
         // Push right away. When that can't happen (no network, a refused
         // login), the reply is already safe in the clone and any later sync
         // sends it -- say so rather than failing silently.
         guard repo.remoteURL != nil else {
+            sending = false
             sendStatus = "Saved on this phone. This repo has no remote to send it to."
             return
         }
@@ -445,11 +483,13 @@ struct ConversationView: View {
             // the server to confirm the reply (RepoStore.confirmAppPosts): a
             // login without Check-In syncs with no error and sends nothing.
             sending = false
+            unsentHash = hash
             if let reason = RepoStore.detectLocalSQLiteFailure(output) ?? RepoStore.detectAuthFailure(output) {
                 sendStatus = "Saved on this phone; it will go out with the next sync. (\(reason))"
             } else {
                 let confirmed = !AppPosts.pending(repo.fileName).contains(hash)
                 if confirmed {
+                    unsentHash = nil
                     sendStatus = "Sent"
                 } else {
                     let status = store.syncRecords[repo.id]?.remotes.first?.status
@@ -467,6 +507,8 @@ struct ConversationView: View {
                 }
             }
         } catch {
+            sending = false
+            unsentHash = hash
             // A failed sync's error is its whole log; say the one thing
             // that matters.
             if case .offline? = error as? RepoStore.StoreError {
@@ -676,6 +718,9 @@ private struct ReplyBox: View {
     let login: String
     let sending: Bool
     let status: String?
+    let progress: ReplyProgress?
+    let retryLabel: String?
+    let retry: () -> Void
     let waiting: String?
     let canSend: Bool
     var focused: FocusState<Bool>.Binding
@@ -686,7 +731,7 @@ private struct ReplyBox: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let waiting, status == nil {
+            if let waiting, status == nil, progress == nil {
                 Label(waiting, systemImage: "hourglass")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -741,11 +786,15 @@ private struct ReplyBox: View {
                 .disabled(sending || !canSend || draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .accessibilityLabel("Send")
             }
-            if let status {
-                Text(status)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
+            if let progress {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    Text(progress.status).font(.caption).foregroundStyle(.secondary)
+                }
+            } else if let status {
+                Text(status).font(.caption).foregroundStyle(.secondary)
+                if let retryLabel {
+                    Button(retryLabel, action: retry).disabled(sending)
+                }
             }
         }
         .padding(.horizontal, 12)

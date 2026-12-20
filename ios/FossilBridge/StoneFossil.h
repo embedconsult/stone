@@ -20,6 +20,12 @@
 extern "C" {
 #endif
 
+/* Pair on one thread. Calls on that thread can enter recursively. */
+void stone_fossil_hold(void);
+void stone_fossil_release(void);
+/* Owned copies (free both), NULL when absent. since is Unix time. */
+void stone_fossil_current(char **verb, char **repo, double *since);
+
 /*
  * Run an arbitrary Fossil command in-process (e.g. "clone", "init", "sync").
  *
