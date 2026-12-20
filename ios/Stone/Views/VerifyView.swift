@@ -949,6 +949,7 @@ struct VerifyView: View {
             ["uv", "list", "--glob", "events/*"], ["uv", "cat", "--glob", "events/*"], ["sql", "--glob", "x"],
             ["uv", "add", "{file}", "--as", "x", "--glob", "x"], ["uv", "ls", "--glob", "--vfs"],
             ["uv", "ls", "--glob"], ["uv", "ls", "--glob=events/*"],
+            ["uv", "ls", "--all=x"], ["uv", "ls", "-a"], ["uv", "ls", "-l"],
             // Even the signing login: Stone adds -U, and Fossil refuses two.
             ["tag", "add", "--raw", "console-name", "abc", "name", "--user", login],
             ["tag", "cancel", "--raw", "console-name", "abc", "-U", login], ["uv", "list", "-U", login],
@@ -958,6 +959,7 @@ struct VerifyView: View {
             ["uv", "add", "{file}", "--as", "images/x.png"], ["uv", "list"], ["uv", "cat", "images/x.png"],
             ["tag", "add", "--raw", "console-name", "abc", "name"],
             ["tag", "cancel", "--raw", "console-name", "abc"],
+            ["uv", "ls", "--all"], ["uv", "ls", "--all", "--glob", "images/*"],
             // stone-media's three forms.
             ["ticket", "add", "type", "Media", "status", "Open", "title", "T", "comment", "guid: x",
              "--uuid-override", String(repeating: "b", count: 40), "-q"],

@@ -471,7 +471,9 @@ enum PluginHost {
         "uv list": Allowed(),
         // --glob PATTERN only filters the names read (Fossil 2.26
         // unversioned.c: "name GLOB %Q"); Airport Game lists its log so.
-        "uv ls": Allowed(valued: ["--glob"]),
+        // --all adds deleted names, which an app's query of unversioned can
+        // already read; the Console picks unused image names with it.
+        "uv ls": Allowed(flags: ["--all"], valued: ["--glob"]),
         "tag add": Allowed(flags: ["--raw"], firstArgument: "console-name", writes: true),
         "tag cancel": Allowed(flags: ["--raw"], firstArgument: "console-name", writes: true),
         // stone-media's records (stone run 92e392368a, Dec 11): import a feed
