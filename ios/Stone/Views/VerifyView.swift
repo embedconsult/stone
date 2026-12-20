@@ -388,6 +388,9 @@ struct VerifyView: View {
             window.windowScene = nil
         }
         window.frame = bounds.offsetBy(dx: -2 * bounds.width, dy: 0)
+        // This lays out long posts on the main thread on purpose, so it may
+        // itself pass the Hang Log's half second: label any such entry.
+        HangLog.doing("Verify This Build: drawing \(posts.count) long posts on purpose to measure memory; a freeze here is expected")
         let start = CACurrentMediaTime()
         let host = UIHostingController(rootView: ScrollView {
             VStack(spacing: 12) {
