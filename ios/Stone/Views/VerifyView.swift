@@ -1177,7 +1177,7 @@ struct VerifyView: View {
     /// bridge's idle limit (3 s here, 60 s for real syncs), shows as a
     /// failure saying why, and is noted in the Hang Log.
     private func stalledSyncEnds() async -> VerifyOutcome {
-        var outcome = VerifyOutcome(name: "A sync whose server never answers ends within 10 s and is noted in the Hang Log")
+        var outcome = VerifyOutcome(name: "A sync or uv sync whose server never answers ends within 10 s and is noted in the Hang Log")
         var port: Int32 = 0
         let fd = stone_fossil_silent_listener(&port)
         guard fd >= 0 else {
@@ -1204,10 +1204,18 @@ struct VerifyView: View {
         if failed, case .failure(let reason) = RepoStore.status(for: RepoStore.StoreError.fossil(result.output)) {
             shownWithReason = reason.hasPrefix("Stone ended this sync:")
         }
+        // uv sync holds the same lock, so it must end the same way (Dec 20:
+        // an unwatched one could hold every later Fossil call, a reply too).
+        let uvStarted = Date()
+        let uv = await FossilEngine.shared.run(["uv", "sync", "http://stone:x@127.0.0.1:\(port)/", "-R", repo], idleLimit: 3)
+        let uvSeconds = Date().timeIntervalSince(uvStarted)
+        let uvEnded = uvSeconds < 10 && RepoStore.detectStall(uv.output) != nil
         outcome.passed = seconds < 10 && shownWithReason
-            && added.contains("Verify's silent server")
+            && added.contains("Verify's silent server") && uvEnded
         var detail = String(format: "%.1f s: ", seconds)
         detail += RepoStore.detectStall(result.output) ?? ("no stall line; " + String(result.output.suffix(80)))
+        detail += String(format: "; uv sync %.1f s: ", uvSeconds)
+            + (RepoStore.detectStall(uv.output) ?? ("no stall line; " + String(uv.output.suffix(80))))
         outcome.detail = detail
         return outcome
     }

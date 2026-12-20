@@ -76,7 +76,10 @@ void stone_fossil_current(char **verb, char **repo, double *since) {
     pthread_mutex_unlock(&holder_lock);
 }
 
-/* Copy before fossil_main rearranges argv. Never record a remote URL. */
+/* Copy before fossil_main rearranges argv. Never record a remote URL.
+ * Each command clears the record when it ends, so between the commands of a
+ * writer's hold it reads empty for a few milliseconds; only a reply waiting
+ * behind a sync shows it, and a sync never waits behind that gap visibly. */
 static void record_holder(int argc, char **argv) {
     const char *verb = argc > 1 ? argv[1] : NULL;
     const char *path = NULL;
@@ -120,7 +123,10 @@ static void record_holder(int argc, char **argv) {
  * so the repository is flushed and closed before we unwind. Each fossil_main()
  * begins with memset(&g,0,...), so global state is reset for the next request.
  * The single g_fossil_lock guarantees only one armed call at a time, so a
- * single jmp_buf suffices.
+ * single jmp_buf suffices. The lock is recursive (stone_fossil_hold), so this
+ * stays true only while nothing calls invoke_fossil from inside fossil_main
+ * on the same thread; nothing does, and a callback that did would clobber
+ * this one global.
  */
 static jmp_buf g_exit_jmp;
 static int g_exit_armed = 0;
@@ -343,7 +349,7 @@ static ServerState g_server = {.listen_fd = -1, .port = 0, .repo_path = NULL,
  * queued behind it (stone, forum bf03cfb54e). A connect() that never
  * completes is not watched here; the kernel ends it (about 75 s).
  *
- * While sync, pull, push, clone or configuration runs, a thread looks once a
+ * While sync, pull, push, clone, configuration or uv sync runs, a thread looks once a
  * second at each connected TCP socket that the command could own: opened
  * since it began (an fd and local port not seen at the start), to the port
  * of the command's URL, and not one of the loopback server's connections.
@@ -538,8 +544,11 @@ static void *stall_watch_main(void *arg) {
 static StallWatch *stall_watch_begin(int argc, char *argv[], int idle_seconds) {
     if (argc < 2 || argv[1] == NULL) return NULL;
     const char *cmd = argv[1];
+    /* uv sync too: it talks to the server under the same lock, and a stalled
+     * one held every later Fossil call, a reply's save included (Dec 20). */
+    const int uv_sync = strcmp(cmd, "uv") == 0 && argc > 2 && argv[2] != NULL && strcmp(argv[2], "sync") == 0;
     if (strcmp(cmd, "sync") != 0 && strcmp(cmd, "pull") != 0 && strcmp(cmd, "push") != 0
-        && strcmp(cmd, "clone") != 0 && strcmp(cmd, "configuration") != 0) return NULL;
+        && strcmp(cmd, "clone") != 0 && strcmp(cmd, "configuration") != 0 && !uv_sync) return NULL;
     StallWatch *w = (StallWatch *)calloc(1, sizeof(StallWatch));
     if (w == NULL) return NULL;
     w->idle_limit = idle_seconds > 0 ? idle_seconds : STONE_IDLE_DEFAULT;

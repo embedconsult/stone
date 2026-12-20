@@ -158,6 +158,9 @@ actor FossilEngine {
 
 /// Register writers before competing for the bridge. A sync that was already
 /// queued on the mutex must check again once it owns it.
+/// The per-thread write depth (holdsWrite) is sound because a write runs
+/// synchronously on one queue thread. If a write ever suspends (async) inside
+/// its hold, that guard must be revisited.
 final class FossilGate: @unchecked Sendable {
     static let shared = FossilGate()
     private let condition = NSCondition()
