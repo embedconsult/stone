@@ -57,6 +57,23 @@ int main(int argc, char **argv) {
         if (rc != 0) return 1;
     }
 
+    const struct { const char *sql, *bytes; } framing[] = {
+        {"SELECT 'a'||char(31)||'b', 'c'||char(30)||'d'", "a\x1D" "fb\x1F" "c\x1D" "ed\x1E"},
+        {"SELECT CAST(x'410042' AS TEXT)", "A\x1D" "0B\x1E"},
+        {"SELECT char(29)", "\x1D" "d\x1E"},
+        {"SELECT ''", "\x1E"},
+        {"SELECT NULL", "\x1E"},
+        /* An empty one-cell row between others (wasm-runtime). */
+        {"SELECT 'x' UNION ALL SELECT '' UNION ALL SELECT 'y'", "x\x1E\x1Ey\x1E"},
+    };
+    for (size_t i = 0; i < sizeof framing / sizeof framing[0]; i++) {
+        char *out = NULL;
+        int rc = stone_fossil_query(repo_path, framing[i].sql, &out);
+        expect_eq_int(framing[i].sql, rc, 0);
+        expect_eq_str(framing[i].sql, out, framing[i].bytes);
+        free(out);
+    }
+
     /* 1. The ticket table exists on a stock init. */
     {
         char *out = NULL;

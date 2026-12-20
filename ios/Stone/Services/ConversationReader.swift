@@ -32,10 +32,10 @@ enum ConversationReader {
         FROM forumpost f JOIN blob b ON b.rid = f.fpid LEFT JOIN event e ON e.objid = f.fpid
         """
         let rows: [ForumPostRow] = FossilQuery.rows(fossilPath, sql).compactMap { r in
-            guard r.count >= 8, let rid = Int(r[0]), let root = Int(r[1]), let mtime = Double(r[4]) else { return nil }
+            guard r.count == 8, let rid = Int(r[0]), let root = Int(r[1]), let mtime = Double(r[4]) else { return nil }
             return ForumPostRow(rid: rid, rootRid: root, previousRid: Int(r[2]) ?? 0,
                                 inReplyToRid: Int(r[3]) ?? 0, mtime: mtime, hash: r[5],
-                                user: r[6], comment: r[7...].joined(separator: "\u{1F}"))
+                                user: r[6], comment: r[7])
         }
         return ForumThreads.assemble(rows).map {
             Loaded(id: ConversationID(repoID: repoID, kind: .thread, key: $0.rootHash),
