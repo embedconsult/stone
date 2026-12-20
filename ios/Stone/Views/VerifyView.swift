@@ -636,10 +636,11 @@ struct VerifyView: View {
     /// forum fbf5a142e9): on a new repository with no server, a POST run
     /// starts a thread and replies in it, each found again in the forum
     /// under the hash given, received false; a GET run is refused; text
-    /// holding an OCX message is invalid and writes nothing; markdown renders
-    /// a link.
+    /// holding an OCX message is invalid and writes nothing. Replies to a
+    /// private post or in a private thread answer not_found and write
+    /// nothing. Markdown renders a link.
     private func hostV1Writes() async -> VerifyOutcome {
-        var outcome = VerifyOutcome(name: "An app's forum_post starts a thread and replies, only on a POST, refuses an OCX message, and markdown renders")
+        var outcome = VerifyOutcome(name: "An app's forum_post starts a thread and replies only on a POST, refuses OCX messages and replies to private posts or threads, and markdown renders")
         let path = FileManager.default.temporaryDirectory.appendingPathComponent("v1-\(UUID().uuidString).fossil").path
         defer {
             AppPosts.clear(URL(fileURLWithPath: path).lastPathComponent)
@@ -674,7 +675,34 @@ struct VerifyView: View {
             let unsent = (thread["received"] as? Bool) == false && (reply["received"] as? Bool) == false
             let denied = ((refused["error"] as? [String: Any])?["code"] as? String) == "denied"
             let rendered = html.contains("<a href=\"https://example.com\">link</a>")
-            return ("found \(found), received false \(unsent), GET refused \(denied), OCX message refused \(invalid) (posts \(posts)), unknown operation and blank title invalid \(others), repository by project code only \(scoped), markdown \(rendered)",
+            let sibling = HostV1.fossil(["operation": "forum_post", "to": first, "text": "Third"], post)
+            guard let third = sibling["hash"] as? String else { return ("public reply: \(sibling)", false) }
+            func forumCount() -> String? {
+                FossilQuery.rows(path, "SELECT count(*) FROM event WHERE type='f'").first?.first
+            }
+            // Hold one reply while the root is public, then hold the root
+            // and try both it and the reply that stayed public.
+            for hash in [second, first] {
+                let tag = FossilEngine.shared.runNow(["tag", "add", "--raw", "private", hash, "-R", path])
+                guard tag.succeeded else { return ("tag private \(hash): \(tag.exitCode) \(tag.output)", false) }
+                let held = FossilQuery.rows(path, """
+                    SELECT uuid FROM blob JOIN private USING(rid)
+                    WHERE uuid IN ('\(first)','\(second)','\(third)')
+                    """).compactMap { $0.first }
+                let expected = hash == second ? [second] : [second, first]
+                guard Set(held) == Set(expected) else { return ("private posts: \(held), expected \(expected)", false) }
+                let parents = hash == second ? [second] : [first, third]
+                for parent in parents {
+                    guard forumCount() == "3" else { return ("expected three forum posts before replying to \(parent)", false) }
+                    let result = HostV1.fossil(["operation": "forum_post", "to": parent, "text": "Fourth"], post)
+                    let failure = result["error"] as? [String: String]
+                    let after = forumCount()
+                    guard failure == ["code": "not_found", "message": "no forum post \(parent) here"], after == "3" else {
+                        return ("reply to \(parent): \(result), posts \(after ?? "?")", false)
+                    }
+                }
+            }
+            return ("found \(found), received false \(unsent), GET refused \(denied), OCX message refused \(invalid) (posts \(posts)), private posts and threads refused without writing, unknown operation and blank title invalid \(others), repository by project code only \(scoped), markdown \(rendered)",
                     found && unsent && denied && invalid && others && scoped && rendered)
         }.value
         outcome.passed = ok
