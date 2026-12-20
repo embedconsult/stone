@@ -333,6 +333,7 @@ struct VerifyView: View {
         session.auto.append(await hangIsLogged())
         session.auto.append(await stalledSyncEnds())
         session.auto.append(await replyBeforeNextSync())
+        session.auto.append(await syncInsideWriteRefused())
         session.auto.append(await extraRemoteSyncs())
         session.auto.append(await appSqlAnswers())
         session.auto.append(await appReadsPost())
@@ -1143,6 +1144,31 @@ struct VerifyView: View {
         outcome.detail = (readOK ? "content() read a check-in of \(repo.name)" : "content() gave: \(read.prefix(120))")
             + "; " + (renderOK ? "the Markdown rendered" : "the render gave: \((error.isEmpty ? html : error).prefix(120))")
             + "; options before the command refused \(optionsRefused); query cells preserved \(cellsOK)"
+        return outcome
+    }
+
+    /// The One Place's review of send-first: a sync started inside a post's
+    /// save on the same thread would wait for that save forever. It must be
+    /// refused at once, plainly, and noted in the Hang Log; a sync on another
+    /// thread is not affected by this thread's write.
+    private func syncInsideWriteRefused() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "A sync started inside a post's save is refused at once, not left waiting")
+        let before = HangLog.shared.text()
+        let (code, output, seconds) = await withCheckedContinuation { (continuation: CheckedContinuation<(Int32, String, TimeInterval), Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let started = Date()
+                FossilGate.shared.enterWrite(nil)
+                let result = FossilEngine.shared.runNow(["sync", "http://127.0.0.1:9/none", "-R", "/nonexistent.fossil"])
+                FossilGate.shared.leaveWrite()
+                continuation.resume(returning: (result.exitCode, result.output, Date().timeIntervalSince(started)))
+            }
+        }
+        let added = String(HangLog.shared.text().dropFirst(before.count))
+        let refused = code == -1 && output.hasPrefix("Stone refused to start fossil sync")
+        let logged = added.contains("Stone refused to start fossil sync")
+        let noURL = !output.contains("127.0.0.1") && !added.contains("127.0.0.1")
+        outcome.passed = refused && logged && noURL && seconds < 2
+        outcome.detail = "refused \(refused), logged \(logged), no address shown \(noURL), in \(String(format: "%.2f", seconds)) s"
         return outcome
     }
 

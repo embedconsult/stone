@@ -42,6 +42,13 @@ actor FossilEngine {
                             onStart: () -> Void = {}) -> CommandResult {
         let network = ["sync", "pull", "push", "clone"].contains(args.first ?? "")
             || args.starts(with: ["uv", "sync"]) || args.starts(with: ["configuration", "pull"])
+        // A sync started inside a write on this thread would wait for that
+        // write forever (it counts itself): refuse it plainly instead.
+        if network, FossilGate.shared.holdsWrite {
+            let why = "Stone refused to start fossil \(args.first ?? "") while saving a post on the same thread; that would wait forever."
+            HangLog.fault(why)
+            return CommandResult(exitCode: -1, output: why)
+        }
         if network { FossilGate.shared.enterSync() }
         defer { if network { stone_fossil_release() } }
         onStart()
@@ -170,7 +177,12 @@ final class FossilGate: @unchecked Sendable {
         }
     }
 
+    private static let writeKey = "StoneFossilGateWrite"
+    /// This thread is inside enterWrite/leaveWrite.
+    var holdsWrite: Bool { (Thread.current.threadDictionary[Self.writeKey] as? Int ?? 0) > 0 }
+
     func enterWrite(_ progress: ReplyProgress?) {
+        Thread.current.threadDictionary[Self.writeKey] = (Thread.current.threadDictionary[Self.writeKey] as? Int ?? 0) + 1
         condition.lock()
         writers += 1
         condition.unlock()
@@ -180,6 +192,7 @@ final class FossilGate: @unchecked Sendable {
     }
 
     func leaveWrite() {
+        Thread.current.threadDictionary[Self.writeKey] = (Thread.current.threadDictionary[Self.writeKey] as? Int ?? 1) - 1
         stone_fossil_release()
         condition.lock()
         writers -= 1
