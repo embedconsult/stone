@@ -40,7 +40,7 @@ struct ConversationView: View {
     @State private var shownCount = Self.pageSize
     /// A post too long for a bubble, shown whole in a sheet.
     @State private var wholePost: ConversationPost?
-    private static let pageSize = 100
+    static let pageSize = 30
     /// What the session answering this thread is doing, read from its
     /// posts on each reload; nil for a ticket, or a thread that isn't a
     /// session's.
@@ -484,7 +484,7 @@ struct ConversationView: View {
 /// One post as a bubble: the login's own on the right, everyone else's on
 /// the left. Equal when its post and side are, so SwiftUI redraws it (and
 /// re-reads its markdown) only when the post itself changed.
-private struct BubbleView: View, Equatable {
+struct BubbleView: View, Equatable {
     let post: ConversationPost
     let own: Bool
     let reply: () -> Void
@@ -531,7 +531,7 @@ private struct BubbleView: View, Equatable {
                 // takes the tap, and its links didn't open (stone, forum 82fbe873c7,
                 // Nov 4). Select Text in the context menu opens the post in a
                 // selectable view instead.
-                Text(Self.rendered(post, said: message?.said))
+                Text((renderCache ?? Self.sharedCache).rendered(post, said: message?.said))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .foregroundStyle(own ? Color.white : Color.primary)
@@ -583,17 +583,37 @@ private struct BubbleView: View, Equatable {
         }
     }
 
-    /// Markdown for markdown posts (links, emphasis, code; line breaks kept
-    /// as written), plain text for anything else.
-    /// `said`: an OCX message's words in place of the post (OCXMessage.said).
-    private static func rendered(_ post: ConversationPost, said: String? = nil) -> AttributedString {
-        var body = ConversationWriter.removingImages(from: said ?? post.body ?? "(couldn't read this post)")
-        if body.utf8.count > bubbleLimit {
-            body = String(body.prefix(bubbleLimit)) + "\n…"
+    // Verify supplies a fresh cache for each measurement.
+    var renderCache: RenderCache? = nil
+    @MainActor private static let sharedCache = RenderCache()
+
+    @MainActor
+    final class RenderCache {
+        private struct Key: Hashable {
+            let hash: String
+            let text: String
+            let markdown: Bool
         }
-        let isMarkdown = post.mimetype.isEmpty || post.mimetype.contains("markdown")
-        guard isMarkdown else { return AttributedString(body) }
-        return inline(body)
+
+        private var entries: [Key: AttributedString] = [:]
+
+        func rendered(_ post: ConversationPost, said: String?) -> AttributedString {
+            // Key on the effective text, including the OCX said override,
+            // without retaining the rest of a long post.
+            var body = ConversationWriter.removingImages(from: said ?? post.body ?? "(couldn't read this post)")
+            if body.utf8.count > BubbleView.bubbleLimit {
+                body = String(body.prefix(BubbleView.bubbleLimit)) + "\n…"
+            }
+            let markdown = post.mimetype.isEmpty || post.mimetype.contains("markdown")
+            let key = Key(hash: post.hash, text: body, markdown: markdown)
+            if let hit = entries[key] { return hit }
+            let text = markdown ? BubbleView.inline(body) : AttributedString(body)
+            if entries.count >= 256, let victim = entries.keys.first {
+                entries.removeValue(forKey: victim)
+            }
+            entries[key] = text
+            return text
+        }
     }
 
     private static func inline(_ text: String) -> AttributedString {

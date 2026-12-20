@@ -1,3 +1,4 @@
+import Darwin
 import Network
 import SwiftUI
 import UserNotifications
@@ -328,6 +329,7 @@ struct VerifyView: View {
         }
 
         session.auto.append(await longThreadKeepsUp())
+        session.auto.append(await conversationMemory())
         session.auto.append(await hangIsLogged())
         session.auto.append(await stalledSyncEnds())
         session.auto.append(await extraRemoteSyncs())
@@ -354,6 +356,90 @@ struct VerifyView: View {
         let allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
         session.auto.append(VerifyOutcome(name: "Notifications allowed", passed: allowed,
                                   detail: allowed ? "" : "turned off in iOS Settings, or never asked"))
+    }
+
+    private func footprint() throws -> Int64 {
+        var info = task_vm_info_data_t()
+        let capacity = MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size
+        var count = mach_msg_type_number_t(capacity)
+        let status = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard status == KERN_SUCCESS, info.phys_footprint > 0 else {
+            throw NSError(domain: "Stone.Verify", code: Int(status), userInfo: [
+                NSLocalizedDescriptionKey: "Couldn't read physical footprint (task_info returned \(status))"
+            ])
+        }
+        return Int64(info.phys_footprint)
+    }
+
+    @MainActor
+    private func measureBubbles(_ posts: ArraySlice<ConversationPost>, scene: UIWindowScene) async throws
+        -> (bytes: Int64, ms: Double) {
+        let before = try footprint()
+        let cache = BubbleView.RenderCache()
+        let bounds = scene.coordinateSpace.bounds
+        let window = UIWindow(windowScene: scene)
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            window.windowScene = nil
+        }
+        window.frame = bounds.offsetBy(dx: -2 * bounds.width, dy: 0)
+        let start = CACurrentMediaTime()
+        let host = UIHostingController(rootView: ScrollView {
+            VStack(spacing: 12) {
+                ForEach(posts) { post in
+                    BubbleView(post: post, own: post.author == "You", reply: {}, choose: { _ in },
+                               showWhole: {}, decided: false, fossilPath: nil, renderCache: cache)
+                        .equatable()
+                        .id(post.hash)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }.defaultScrollAnchor(.bottom))
+        window.rootViewController = host
+        window.isHidden = false
+        window.layoutIfNeeded()
+        host.view.layoutIfNeeded()
+        let ms = (CACurrentMediaTime() - start) * 1_000
+        // Leave the window attached across frames so Core Animation can commit.
+        try await Task.sleep(for: .milliseconds(50))
+        return (try footprint() - before, ms)
+    }
+
+    @MainActor
+    private func conversationMemory() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "A long conversation's first screen uses less memory", passed: false)
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }) else {
+            outcome.detail = "No active window scene"
+            return outcome
+        }
+        let line = "Here are **more words** about the `code` and a [link](https://example.com/). "
+        let posts = (0..<100).map { index -> ConversationPost in
+            var body = "Post \(index). "
+            body += String(repeating: line, count: (4_000 - body.utf8.count) / line.utf8.count)
+            body += String(repeating: "x", count: 4_000 - body.utf8.count)
+            return ConversationPost(hash: "verify-\(index)", author: index.isMultiple(of: 2) ? "You" : "Sam",
+                                    mtime: 2_460_000 + Double(index) / 1440, body: body,
+                                    mimetype: "text/markdown", inReplyTo: nil)
+        }
+        do {
+            let full = try await measureBubbles(posts.suffix(100), scene: scene)
+            try await Task.sleep(for: .milliseconds(500))
+            let page = ConversationView.pageSize
+            let first = try await measureBubbles(posts.suffix(page), scene: scene)
+            outcome.detail = String(format: "100 posts: %+.2f MB; \(page) posts: %+.2f MB. Main-thread layout: %.1f ms and %.1f ms",
+                                    Double(full.bytes) / 1e6, Double(first.bytes) / 1e6, full.ms, first.ms)
+            outcome.passed = full.bytes > 0 && first.bytes <= full.bytes / 2
+        } catch {
+            outcome.detail = error.localizedDescription
+        }
+        return outcome
     }
 
     /// Hand check 19, made automatic: the longest thread on this phone
@@ -385,7 +471,7 @@ struct VerifyView: View {
             return outcome
         }
         let id = ConversationID(repoID: longest.repo.id, kind: .thread, key: longest.root)
-        let page = 100
+        let page = ConversationView.pageSize
         let started = Date()
         let result = await ConversationStore.shared.posts(for: id, fossilPath: longest.path, newest: page)
         let seconds = Date().timeIntervalSince(started)
