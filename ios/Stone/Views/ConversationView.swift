@@ -76,6 +76,7 @@ struct ConversationView: View {
     private var fossilPath: String? { repo.map { store.fileURL(for: $0).path } }
 
     var body: some View {
+        let bubblePath = fossilPath
         ScrollViewReader { proxy in
             ScrollView {
                 // A plain VStack, not a LazyVStack: lazy rows of very
@@ -106,7 +107,7 @@ struct ConversationView: View {
                                    },
                                    showWhole: { wholePost = post },
                                    decided: decided.contains(post.hash),
-                                   fossilPath: fossilPath)
+                                   fossilPath: bubblePath)
                             .equatable()
                             .id(post.hash)
                         let turn = steps(after: post)

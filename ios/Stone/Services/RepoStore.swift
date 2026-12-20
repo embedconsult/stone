@@ -123,28 +123,52 @@ final class RepoStore: ObservableObject {
     private let fileManager = FileManager.default
     private var loggedFaults: Set<String> = []
 
+    private let repositoriesDir: URL
+    @Published private(set) var folderError: String?
+
     init() {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        repositoriesDir = base.appendingPathComponent("Repositories", isDirectory: true)
+        do {
+            try fileManager.createDirectory(at: repositoriesDir, withIntermediateDirectories: true)
+        } catch {
+            recordFolderFailure(error)
+            return
+        }
         load()
+    }
+
+    @discardableResult
+    private func recordFolderFailure(_ cause: Error) -> StoreError {
+        let message = "Stone couldn't set up its folder for repositories: \(cause.localizedDescription) "
+            + "Restart Stone. If it keeps happening, tell the maintainer."
+        folderError = message
+        HangLog.fault(message)
+        return .folder(message)
+    }
+
+    // Check for removal only when adding a repository, never when drawing rows.
+    private func requireFolder() throws {
+        if let folderError { throw StoreError.folder(folderError) }
+        do {
+            let attributes = try fileManager.attributesOfItem(atPath: repositoriesDir.path)
+            guard (attributes[.type] as? FileAttributeType) == .typeDirectory else {
+                throw CocoaError(.fileWriteFileExists)
+            }
+        } catch {
+            throw recordFolderFailure(error)
+        }
     }
 
     // MARK: - Locations
 
-    /// Directory holding every `.fossil` file plus the metadata index.
-    private var repositoriesDir: URL {
-        let base = fileManager.urls(for: .applicationSupportDirectory,
-                                    in: .userDomainMask)[0]
-        let dir = base.appendingPathComponent("Repositories", isDirectory: true)
-        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
-
     private var indexURL: URL {
-        repositoriesDir.appendingPathComponent("index.json")
+        repositoriesDir.appendingPathComponent("index.json", isDirectory: false)
     }
 
     /// Absolute location of a repository's `.fossil` database file.
     func fileURL(for repo: Repo) -> URL {
-        repositoriesDir.appendingPathComponent(repo.fileName)
+        repositoriesDir.appendingPathComponent(repo.fileName, isDirectory: false)
     }
 
     // MARK: - Persistence of the metadata index
@@ -165,8 +189,9 @@ final class RepoStore: ObservableObject {
 
     /// Create a brand-new empty repository.
     func createRepo(named name: String) async throws {
+        try requireFolder()
         let fileName = Self.fileName(for: name)
-        let path = repositoriesDir.appendingPathComponent(fileName).path
+        let path = repositoriesDir.appendingPathComponent(fileName, isDirectory: false).path
         let result = await engine.run(["init", path])
         guard result.succeeded else { throw StoreError.fossil(result.output) }
         var repo = Repo(name: name, fileName: fileName)
@@ -177,8 +202,9 @@ final class RepoStore: ObservableObject {
 
     /// Clone a remote repository into a new local `.fossil` file.
     func cloneRepo(named name: String, remoteURL: String, password: String?) async throws {
+        try requireFolder()
         let fileName = Self.fileName(for: name)
-        let path = repositoriesDir.appendingPathComponent(fileName).path
+        let path = repositoriesDir.appendingPathComponent(fileName, isDirectory: false).path
         let id = UUID()
         let authURL = try Self.urlWithPassword(remoteURL, password: password)
         let result = await engine.run(["clone", authURL, path])
@@ -1066,6 +1092,7 @@ final class RepoStore: ObservableObject {
     // MARK: - Helpers
 
     enum StoreError: LocalizedError, Equatable {
+        case folder(String)
         case fossil(String)
         case noRemote
         case passwordNeedsUsername
@@ -1077,7 +1104,7 @@ final class RepoStore: ObservableObject {
             case .fossil(let msg): return msg.isEmpty ? "Fossil command failed." : msg
             case .noRemote: return "This repository has no remote configured."
             case .offline: return "This phone is offline."
-            case .remote(let message): return message
+            case .remote(let message), .folder(let message): return message
             case .passwordNeedsUsername:
                 return "A password needs a username in the remote URL first — e.g. https://user@host/repo, not just https://host/repo."
             }

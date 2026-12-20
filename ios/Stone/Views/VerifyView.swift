@@ -286,11 +286,21 @@ struct VerifyView: View {
                                   detail: version.output.trimmingCharacters(in: .whitespacesAndNewlines)))
 
         for repo in store.repos {
-            let path = store.fileURL(for: repo).path
+            let repoStore = store
+            let start = DispatchTime.now().uptimeNanoseconds
+            for _ in 0..<1_000 {
+                withExtendedLifetime(repoStore.fileURL(for: repo)) {}
+            }
+            let elapsed = DispatchTime.now().uptimeNanoseconds - start
+            let timing = String(format: "1,000 repository paths in %.3f ms (under 5 ms required)",
+                                Double(elapsed) / 1_000_000)
+            let path = repoStore.fileURL(for: repo).path
             let rows = await Task.detached { FossilQuery.rows(path, "SELECT count(*) FROM blob") }.value
             let count = rows.first?.first ?? ""
-            session.auto.append(VerifyOutcome(name: "\(repo.name) opens", passed: !count.isEmpty,
-                                      detail: count.isEmpty ? "couldn't read the clone" : "\(count) artifacts"))
+            let opened = count.isEmpty ? "couldn't read the clone" : "\(count) artifacts"
+            session.auto.append(VerifyOutcome(name: "\(repo.name) opens and builds paths quickly",
+                                              passed: !count.isEmpty && elapsed < 5_000_000,
+                                              detail: "\(opened), \(timing)"))
         }
 
         for repo in store.repos {
@@ -398,12 +408,17 @@ struct VerifyView: View {
     }
 
     /// Hand check 20, made automatic: freezes the screen for 2.5 s on
-    /// purpose (the watchdog notes a hang 1 to 1.5 s in) and checks that
+    /// purpose (allowing for the probe interval and half-second timeout) and checks that
     /// the hang log (df86c49754) noted it, with the
     /// step just before and how long it lasted. Asked for on stone forum
     /// 212c1ae20d.
     private func hangIsLogged() async -> VerifyOutcome {
         var outcome = VerifyOutcome(name: "A 2.5 s freeze is noted in the Hang Log")
+        guard HangLog.threshold == 0.5 else {
+            outcome.passed = false
+            outcome.detail = "Expected a 0.5 s timeout, found \(HangLog.threshold) s"
+            return outcome
+        }
         let before = HangLog.shared.text()
         HangLog.doing("Verify This Build: freezing the screen for 2.5 s on purpose")
         Thread.sleep(forTimeInterval: 2.5)
