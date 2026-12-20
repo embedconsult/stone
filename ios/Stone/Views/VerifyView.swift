@@ -1006,7 +1006,8 @@ struct VerifyView: View {
         let script = ".mode json\nSELECT CAST(content(uuid) AS TEXT) AS c FROM blob WHERE rid=(SELECT objid FROM event WHERE type='ci' ORDER BY (objid IN (SELECT rid FROM delta)) DESC, mtime DESC LIMIT 1);\n"
         let (read, html, error, optionsRefused, cellsOK) = await Task.detached { () -> (String, String, String, Bool, Bool) in
             func query(_ sql: String) -> [[String]]? {
-                let request = #"{"sql":"\#(sql)"}"#
+                guard let data = try? JSONSerialization.data(withJSONObject: ["sql": sql]),
+                      let request = String(data: data, encoding: .utf8) else { return nil }
                 guard let reply = PluginHost.answer(Unmanaged.passUnretained(context).toOpaque(), "query", request) else { return nil }
                 defer { free(reply) }
                 guard let object = try? JSONSerialization.jsonObject(with: Data(String(cString: reply).utf8)),

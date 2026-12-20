@@ -26,7 +26,14 @@ enum FossilQuery {
         }
         defer { if let outPtr { free(outPtr) } }
         guard rc == 0, let outPtr else { return nil }
-        return decode(String(cString: outPtr))
+        guard let rows = decode(String(cString: outPtr)) else {
+            // Callers read nil as "nothing here", so say it was a fault (§5).
+            let file = URL(fileURLWithPath: fossilPath).lastPathComponent
+            HangLog.appFault("query reply malformed \(file)",
+                             "Stone couldn't decode a query reply from \(file); the bridge's encoding broke.")
+            return nil
+        }
+        return rows
     }
 
     /// Each separator commits even an empty cell, so a row of one empty
