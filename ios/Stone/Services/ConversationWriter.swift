@@ -21,7 +21,7 @@ enum ConversationWriter {
     @discardableResult
     static func reply(in conversation: ConversationID, to target: ConversationPost?,
                       latest: ConversationPost, login: String, body: String,
-                      fossilPath: String) async throws -> String {
+                      fossilPath: String, progress: ReplyProgress? = nil) async throws -> String {
         let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw WriteError.emptyBody }
         let artifact: String
@@ -36,13 +36,20 @@ enum ConversationWriter {
             }
             artifact = ConversationArtifact.ticketComment(ticket: conversation.key, user: login, comment: comment)
         }
-        return try await store(artifact, kind: conversation.kind, fossilPath: fossilPath)
+        return try await store(artifact, kind: conversation.kind, fossilPath: fossilPath, progress: progress)
     }
 
-    static func store(_ artifact: String, kind: ConversationID.Kind, fossilPath: String) async throws -> String {
+    static func store(_ artifact: String, kind: ConversationID.Kind, fossilPath: String,
+                      progress: ReplyProgress? = nil) async throws -> String {
         let hash: String
         do {
-            hash = try PostArtifactWriter.write(artifact, kind: kind, fossilPath: fossilPath)
+            hash = try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(with: Result {
+                        try PostArtifactWriter.write(artifact, kind: kind, fossilPath: fossilPath, progress: progress)
+                    })
+                }
+            }
         } catch PostArtifactWriter.WriteError.workingDirectory(let error),
                 PostArtifactWriter.WriteError.artifactFile(let error) {
             throw error
@@ -73,7 +80,8 @@ enum PostArtifactWriter {
         case unknownOutcome(String?)
     }
 
-    static func write(_ artifact: String, kind: ConversationID.Kind, fossilPath: String) throws -> String {
+    static func write(_ artifact: String, kind: ConversationID.Kind, fossilPath: String,
+                      progress: ReplyProgress? = nil) throws -> String {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("post-\(UUID().uuidString)", isDirectory: true)
         do {
@@ -87,6 +95,12 @@ enum PostArtifactWriter {
         } catch { throw WriteError.artifactFile(error) }
 
         let engine = FossilEngine.shared
+        FossilGate.shared.enterWrite(progress)
+        defer {
+            progress?.finished()
+            FossilGate.shared.leaveWrite()
+            progress?.logWait()
+        }
         // Check both artifact hash formats Fossil supports.
         let names = [engine.runNow(["sha3sum", file.path]), engine.runNow(["sha1sum", file.path])]
             .compactMap { $0.succeeded ? $0.output.split(separator: " ").first.map(String.init) : nil }
@@ -186,3 +200,64 @@ extension ConversationWriter {
     }
 }
 
+
+/// Shared by the synchronous writer and the screen's status timer.
+final class ReplyProgress: @unchecked Sendable {
+    private let title: String
+    private let names: [String: String]
+    private let lock = NSLock()
+    private var started: TimeInterval?
+    private var blocker: FossilHolder?
+    private var done = false
+    private var slowWait: String?
+
+    init(title: String, names: [String: String] = [:]) {
+        self.title = title
+        self.names = names
+    }
+
+    func waiting() {
+        lock.withLock {
+            started = ProcessInfo.processInfo.systemUptime
+            blocker = FossilHolder.current
+        }
+    }
+
+    func saving() {
+        lock.withLock {
+            guard let started else { return }
+            let elapsed = ProcessInfo.processInfo.systemUptime - started
+            self.started = nil
+            if elapsed > 5 {
+                slowWait = "A reply in \(title) waited \(duration(elapsed)) behind \(describe(blocker))."
+            }
+        }
+    }
+
+    func finished() { lock.withLock { done = true } }
+    func logWait() {
+        if let message = lock.withLock({ slowWait }) { HangLog.fault(message) }
+    }
+    var hasFinished: Bool { lock.withLock { done } }
+    var isWaiting: Bool { lock.withLock { started != nil } }
+
+    var status: String {
+        lock.withLock {
+            guard let started else { return "Saving…" }
+            if let current = FossilHolder.current { blocker = current }
+            let elapsed = ProcessInfo.processInfo.systemUptime - started
+            return "Waiting for the \(describe(blocker)) to finish (\(duration(elapsed)))…"
+        }
+    }
+
+    private func describe(_ holder: FossilHolder?) -> String {
+        guard let holder else { return "current command" }
+        guard let file = holder.file else { return holder.verb }
+        return "\(holder.verb) of \(names[file] ?? file)"
+    }
+
+    private func duration(_ elapsed: TimeInterval) -> String {
+        let seconds = Int(elapsed)
+        return (seconds >= 60 ? "\(seconds / 60) min " : "") + "\(seconds % 60) s"
+    }
+}

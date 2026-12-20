@@ -32,22 +32,22 @@ actor FossilEngine {
     /// `idleLimit` seconds instead of the bridge's 60 (forum bf03cfb54e).
     /// For Verify This Build's stalled-sync check.
     func run(_ args: [String], idleLimit: Int32) -> CommandResult {
-        withCArgv(args) { argc, argv in
-            var outPtr: UnsafeMutablePointer<CChar>? = nil
-            let code = stone_fossil_run_idle(argc, argv, &outPtr, idleLimit)
-            let text = outPtr.map { String(cString: $0) } ?? ""
-            if let p = outPtr { free(p) }
-            return CommandResult(exitCode: code, output: text)
-        }
+        runNow(args, idleLimit: idleLimit)
     }
 
     /// `run`, for a caller on a thread of its own that can't await: a
     /// plugin's import (PluginHost), answered while its module runs. The C
     /// bridge serializes Fossil runs itself.
-    nonisolated func runNow(_ args: [String]) -> CommandResult {
-        withCArgv(args) { argc, argv in
+    nonisolated func runNow(_ args: [String], idleLimit: Int32 = 0,
+                            onStart: () -> Void = {}) -> CommandResult {
+        let network = ["sync", "pull", "push", "clone"].contains(args.first ?? "")
+            || args.starts(with: ["uv", "sync"]) || args.starts(with: ["configuration", "pull"])
+        if network { FossilGate.shared.enterSync() }
+        defer { if network { stone_fossil_release() } }
+        onStart()
+        return withCArgv(args) { argc, argv in
             var outPtr: UnsafeMutablePointer<CChar>? = nil
-            let code = stone_fossil_run(argc, argv, &outPtr)
+            let code = stone_fossil_run_idle(argc, argv, &outPtr, idleLimit)
             let text = outPtr.map { String(cString: $0) } ?? ""
             if let p = outPtr { free(p) }
             return CommandResult(exitCode: code, output: text)
@@ -146,5 +146,61 @@ actor FossilEngine {
                 .assumingMemoryBound(to: UnsafePointer<CChar>?.self)
             return body(Int32(args.count), base)
         }
+    }
+}
+
+/// Register writers before competing for the bridge. A sync that was already
+/// queued on the mutex must check again once it owns it.
+final class FossilGate: @unchecked Sendable {
+    static let shared = FossilGate()
+    private let condition = NSCondition()
+    private var writers = 0
+
+    func enterSync() {
+        while true {
+            condition.lock()
+            while writers > 0 { condition.wait() }
+            condition.unlock()
+            stone_fossil_hold()
+            condition.lock()
+            let admitted = writers == 0
+            condition.unlock()
+            if admitted { return }
+            stone_fossil_release()
+        }
+    }
+
+    func enterWrite(_ progress: ReplyProgress?) {
+        condition.lock()
+        writers += 1
+        condition.unlock()
+        progress?.waiting()
+        stone_fossil_hold()
+        progress?.saving()
+    }
+
+    func leaveWrite() {
+        stone_fossil_release()
+        condition.lock()
+        writers -= 1
+        if writers == 0 { condition.broadcast() }
+        condition.unlock()
+    }
+}
+
+struct FossilHolder: Sendable {
+    let verb: String
+    let file: String?
+    let since: Date
+
+    static var current: Self? {
+        var command: UnsafeMutablePointer<CChar>?
+        var repo: UnsafeMutablePointer<CChar>?
+        var start = 0.0
+        stone_fossil_current(&command, &repo, &start)
+        defer { free(command); free(repo) }
+        guard let command else { return nil }
+        return Self(verb: String(cString: command), file: repo.map { String(cString: $0) },
+                    since: Date(timeIntervalSince1970: start))
     }
 }

@@ -332,6 +332,7 @@ struct VerifyView: View {
         session.auto.append(await conversationMemory())
         session.auto.append(await hangIsLogged())
         session.auto.append(await stalledSyncEnds())
+        session.auto.append(await replyBeforeNextSync())
         session.auto.append(await extraRemoteSyncs())
         session.auto.append(await appSqlAnswers())
         session.auto.append(await appReadsPost())
@@ -1182,6 +1183,83 @@ struct VerifyView: View {
         var detail = String(format: "%.1f s: ", seconds)
         detail += RepoStore.detectStall(result.output) ?? ("no stall line; " + String(result.output.suffix(80)))
         outcome.detail = detail
+        return outcome
+    }
+
+    private func replyBeforeNextSync() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "A reply waits for one sync and goes before the next", passed: false)
+        var port: Int32 = 0
+        let fd = stone_fossil_silent_listener(&port)
+        guard fd >= 0 else {
+            outcome.detail = "Couldn't open the silent server."
+            return outcome
+        }
+        defer { close(fd) }
+        let title = "reply-\(UUID())"
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(title)
+        let repo = dir.appendingPathComponent("sync-\(UUID()).fossil")
+        let local = dir.appendingPathComponent("\(title).fossil")
+        let engine = FossilEngine.shared
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer {
+                AppPosts.clear(local.lastPathComponent)
+                try? FileManager.default.removeItem(at: dir)
+            }
+            for file in [repo, local] {
+                let result = await engine.run(["init", file.path])
+                guard result.succeeded else {
+                    outcome.detail = result.output
+                    return outcome
+                }
+            }
+            let root = ConversationArtifact.forumThread(title: title, user: "stone", body: "First")
+            let hash = try await ConversationWriter.store(root, kind: .thread, fossilPath: local.path)
+            let id = ConversationID(repoID: UUID(), kind: .thread, key: hash)
+            let latest = ConversationPost(hash: hash, author: "stone", mtime: 0, body: "First",
+                                          mimetype: "text/x-markdown", inReplyTo: nil)
+            let progress = ReplyProgress(title: title, names: [repo.lastPathComponent: "Silent server"])
+            let args = ["sync", "http://stone:x@127.0.0.1:\(port)/", "-R", repo.path]
+            let first = Task { await engine.run(args, idleLimit: 7) }
+            let deadline = Date().addingTimeInterval(4)
+            while FossilHolder.current?.file != repo.lastPathComponent && Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let reply = Task {
+                try await ConversationWriter.reply(in: id, to: nil, latest: latest, login: "stone",
+                                                   body: "Second", fossilPath: local.path, progress: progress)
+            }
+            while !progress.isWaiting && Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let holder = FossilHolder.current
+            let observed = progress.isWaiting && holder?.verb == "sync"
+                && holder?.file == repo.lastPathComponent && (holder?.since ?? .distantFuture) <= Date()
+                && progress.status.contains("Waiting for the sync of Silent server to finish")
+            // Compete from outside the actor so its queue can't enforce the order for us.
+            let second: (competing: Bool, wroteFirst: Bool, result: FossilEngine.CommandResult) =
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let competing = progress.isWaiting
+                        var wroteFirst = false
+                        let result = engine.runNow(args, idleLimit: 2) {
+                            wroteFirst = progress.hasFinished
+                        }
+                        continuation.resume(returning: (competing, wroteFirst, result))
+                    }
+                }
+            let stalled = await first.value
+            _ = try await reply.value
+            let lines = HangLog.shared.text().components(separatedBy: "\n").filter {
+                $0.contains("A reply in \(title) waited") && $0.contains("behind sync of Silent server.")
+            }
+            let bothStalled = RepoStore.detectStall(stalled.output) != nil
+                && RepoStore.detectStall(second.result.output) != nil
+            outcome.passed = observed && second.competing && second.wroteFirst && bothStalled && lines.count == 1
+            outcome.detail = "Saw holder \(observed), competing sync \(second.competing), wrote first \(second.wroteFirst), both stalled \(bothStalled), wait entries \(lines.count)."
+        } catch {
+            outcome.detail = error.localizedDescription
+        }
         return outcome
     }
 
