@@ -81,6 +81,25 @@ int main(int argc, char **argv) {
         return 2;
     }
     repo = argv[2];
+    /* Check the app reply before the driver's printable separator conversion. */
+    const struct { const char *sql, *bytes; } framing[] = {
+        {"SELECT 'a'||char(31)||'b', 'c'||char(30)||'d'", "a\x1D" "fb\x1F" "c\x1D" "ed\x1E"},
+        {"SELECT CAST(x'410042' AS TEXT)", "A\x1D" "0B\x1E"},
+        {"SELECT char(29)", "\x1D" "d\x1E"},
+        {"SELECT ''", "\x1E"},
+        {"SELECT NULL", "\x1E"},
+        /* An empty one-cell row between others (wasm-runtime). */
+        {"SELECT 'x' UNION ALL SELECT '' UNION ALL SELECT 'y'", "x\x1E\x1Ey\x1E"},
+    };
+    for (size_t i = 0; i < sizeof framing / sizeof framing[0]; i++) {
+        char *out = NULL, *why = NULL;
+        int rc = stone_fossil_query_why(repo, framing[i].sql, NULL, 0, &out, &why);
+        int ok = rc == 0 && !why && out && !strcmp(out, framing[i].bytes);
+        if (!ok) fprintf(stderr, "FAIL: %s: %s\n", framing[i].sql, why ? why : "unexpected query bytes");
+        free(out);
+        free(why);
+        if (!ok) return 1;
+    }
     pthread_t t[4];
     for (int i = 0; i < 4; i++) pthread_create(&t[i], NULL, reader, NULL);
     time_t end = time(NULL) + atoi(argv[3]);

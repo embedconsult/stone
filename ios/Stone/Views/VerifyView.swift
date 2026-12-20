@@ -1004,7 +1004,18 @@ struct VerifyView: View {
         let place = PluginHost.place(repo, store)
         let context = PluginHost.Context(home: place, others: [])
         let script = ".mode json\nSELECT CAST(content(uuid) AS TEXT) AS c FROM blob WHERE rid=(SELECT objid FROM event WHERE type='ci' ORDER BY (objid IN (SELECT rid FROM delta)) DESC, mtime DESC LIMIT 1);\n"
-        let (read, html, error, optionsRefused) = await Task.detached { () -> (String, String, String, Bool) in
+        let (read, html, error, optionsRefused, cellsOK) = await Task.detached { () -> (String, String, String, Bool, Bool) in
+            func query(_ sql: String) -> [[String]]? {
+                let request = #"{"sql":"\#(sql)"}"#
+                guard let reply = PluginHost.answer(Unmanaged.passUnretained(context).toOpaque(), "query", request) else { return nil }
+                defer { free(reply) }
+                guard let object = try? JSONSerialization.jsonObject(with: Data(String(cString: reply).utf8)),
+                      let fields = object as? [String: Any] else { return nil }
+                return fields["rows"] as? [[String]]
+            }
+            let cells = query("SELECT 'a'||char(31)||'b', 'c'||char(30)||'d', CAST(x'410042' AS TEXT), ''")
+            let cellsOK = cells == [["a\u{1F}b", "c\u{1E}d", "A\u{0}B", ""]]
+                && query("SELECT char(29) UNION ALL SELECT '' UNION ALL SELECT NULL") == [["\u{1D}"], [""], [""]]
             let read = PluginHost.sql(["sql", "--readonly"], input: script, path: place.path)
             let render = PluginHost.fossil(["args": ["test-markdown-render", "--safe", "-"],
                                             "input": "A [link](https://example.com)\n", "repository": place.name], context)
@@ -1016,14 +1027,14 @@ struct VerifyView: View {
                 (PluginHost.fossil(["args": $0, "repository": place.name], context)["error"] as? String) == "The command comes first, before any option."
             }
             return ((read["output"] as? String ?? "") + (read["error"] as? String ?? ""),
-                    render["output"] as? String ?? "", render["error"] as? String ?? "", refused)
+                    render["output"] as? String ?? "", render["error"] as? String ?? "", refused, cellsOK)
         }.value
         let readOK = read.contains("D 20") && read.contains("Z ")
         let renderOK = html.contains("<a href=\"https://example.com\">link</a>")
-        outcome.passed = readOK && renderOK && optionsRefused
+        outcome.passed = readOK && renderOK && optionsRefused && cellsOK
         outcome.detail = (readOK ? "content() read a check-in of \(repo.name)" : "content() gave: \(read.prefix(120))")
             + "; " + (renderOK ? "the Markdown rendered" : "the render gave: \((error.isEmpty ? html : error).prefix(120))")
-            + "; options before the command refused \(optionsRefused)"
+            + "; options before the command refused \(optionsRefused); query cells preserved \(cellsOK)"
         return outcome
     }
 

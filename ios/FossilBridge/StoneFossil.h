@@ -110,14 +110,11 @@ void stone_fossil_server_stop(void);
  *   repo_path : absolute path to the .fossil (SQLite) file to query.
  *   sql       : a single SELECT/PRAGMA statement. Caller-controlled only
  *               (never end-user input) -- no parameter binding is offered.
- *   out_text  : on success, a newly malloc()'d NUL-terminated string, one
- *               result row per line, columns separated by the ASCII Unit
- *               Separator (0x1F) and rows separated by the ASCII Record
- *               Separator (0x1E) -- not '\n'/'\t', since ticket text can
- *               legitimately contain either. A NULL column value is
- *               represented as an empty field. Caller must free() it. Left
- *               untouched on failure. A query matching no rows still
- *               yields "" (non-NULL).
+ *   out_text  : on success, a newly malloc()'d NUL-terminated string, with
+ *               raw 1F between cells and raw 1E after every row (hex).
+ *               UTF-8 text escapes 1D -> 1D 64, 1E -> 1D 65, 1F -> 1D 66,
+ *               00 -> 1D 30. Other bytes pass through. NULL is empty.
+ *               One empty cell gives 1E, no rows gives "". Caller frees it.
  *
  * Returns 0 on success (the query ran, however many rows it returned),
  * non-zero if the database could not be opened read-only or the statement
@@ -126,7 +123,8 @@ void stone_fossil_server_stop(void);
 int stone_fossil_query(const char *repo_path, const char *sql, char **out_text);
 
 /*
- * stone_fossil_query for an app's SQL: one read-only statement on that
+ * stone_fossil_query with the same framing and escapes for an app's SQL:
+ * one read-only statement on that
  * file alone (no ATTACH, no VACUUM INTO or other writes), a BLOB column as
  * padded standard base64 (wasm-host.md's binary values), saying why it failed: on failure (-1) *why_text gets
  * a malloc'd "Error: ..." line with SQLite's own message, such as

@@ -4,12 +4,12 @@ import Foundation
 /// `stone_fossil_query` -- Fossil's own bundled SQLite, never a second SQLite
 /// library in the process (ticket f0c612c027; see MaintainerRequestScanner's
 /// doc for why that matters).
+/// The NUL-terminated reply uses raw 1F between cells and raw 1E after
+/// every row (hex). NULL is empty. App BLOBs are padded standard base64.
+/// UTF-8 text escapes 1D -> 1D 64, 1E -> 1D 65, 1F -> 1D 66, 00 -> 1D 30.
+/// Other bytes pass through. Unknown or incomplete escapes are faults.
 enum FossilQuery {
-    /// Runs `sql` and splits the bridge's encoding (rows separated by the
-    /// ASCII Record Separator, columns by the ASCII Unit Separator -- never
-    /// '\n'/'\t', since post and comment text can contain either) into
-    /// `[[String]]`. Empty on any failure: a missing file, bad SQL, or a table
-    /// this clone doesn't have all read as "nothing here".
+    /// Empty on any failure, including a missing file or table.
     static func rows(_ fossilPath: String, _ sql: String) -> [[String]] {
         ownRows(fossilPath, sql) ?? []
     }
@@ -26,11 +26,42 @@ enum FossilQuery {
         }
         defer { if let outPtr { free(outPtr) } }
         guard rc == 0, let outPtr else { return nil }
-        let text = String(cString: outPtr)
-        guard !text.isEmpty else { return [] }
-        return text.split(separator: "\u{1E}").map {
-            $0.split(separator: "\u{1F}", omittingEmptySubsequences: false).map(String.init)
+        return decode(String(cString: outPtr))
+    }
+
+    /// Each separator commits even an empty cell, so a row of one empty
+    /// cell survives wherever it falls. Nil for an unknown or cut escape,
+    /// or for bytes after the last row terminator.
+    private static func decode(_ text: String) -> [[String]]? {
+        var rows: [[String]] = []
+        var row: [String] = []
+        var cell: [UInt8] = []
+        var bytes = text.utf8.makeIterator()
+        while let byte = bytes.next() {
+            switch byte {
+            case 0x1D:
+                guard let code = bytes.next() else { return nil }
+                switch code {
+                case 0x64: cell.append(0x1D)
+                case 0x65: cell.append(0x1E)
+                case 0x66: cell.append(0x1F)
+                case 0x30: cell.append(0)
+                default: return nil
+                }
+            case 0x1E, 0x1F:
+                row.append(String(decoding: cell, as: UTF8.self))
+                cell.removeAll(keepingCapacity: true)
+                if byte == 0x1E {
+                    rows.append(row)
+                    row = []
+                }
+            default: cell.append(byte)
+            }
         }
+        // The bridge ends every row with 1E, so bytes after the last one
+        // mean the reply was cut or garbled: a fault, not a row.
+        guard row.isEmpty && cell.isEmpty else { return nil }
+        return rows
     }
 
     /// As `rows`, but a failure is an error, not "nothing here": `.failure`
@@ -58,11 +89,10 @@ enum FossilQuery {
         guard rc == 0, let outPtr else {
             return .failure(QueryError(message: whyPtr.map { String(cString: $0) } ?? "Error: the query failed"))
         }
-        let text = String(cString: outPtr)
-        guard !text.isEmpty else { return .success([]) }
-        return .success(text.split(separator: "\u{1E}").map {
-            $0.split(separator: "\u{1F}", omittingEmptySubsequences: false).map(String.init)
-        })
+        guard let rows = decode(String(cString: outPtr)) else {
+            return .failure(QueryError(message: "Error: the query's reply was malformed"))
+        }
+        return .success(rows)
     }
 
     struct QueryError: Error { let message: String }

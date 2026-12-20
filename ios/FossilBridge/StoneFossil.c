@@ -1120,6 +1120,29 @@ static int query_bind(sqlite3_stmt *stmt, const char *const *args, int nargs, ch
     return 0;
 }
 
+/* Copy ordinary UTF-8 bytes in runs. */
+static int query_buf_append_text(char **buf, size_t *len, size_t *cap, const char *text, int n) {
+    int start = 0;
+    for (int i = 0; i < n; i++) {
+        char escape[2] = {0x1D, 0};
+        switch (text[i]) {
+            case 0x1D: escape[1] = 'd'; break;
+            case 0x1E: escape[1] = 'e'; break;
+            case 0x1F: escape[1] = 'f'; break;
+            case 0:    escape[1] = '0'; break;
+            default: continue;
+        }
+        if (query_buf_append(buf, len, cap, text + start, i - start) ||
+            query_buf_append(buf, len, cap, escape, 2)) return -1;
+        start = i + 1;
+    }
+    return query_buf_append(buf, len, cap, text + start, n - start);
+}
+
+/* stone_fossil_query and stone_fossil_query_why return a NUL-terminated
+ * stream. Raw 1F separates cells and raw 1E ends every row. NULL is empty.
+ * In UTF-8 text (hex), 1D -> 1D 64, 1E -> 1D 65, 1F -> 1D 66, 00 -> 1D 30.
+ * Other bytes pass through. App BLOBs use padded standard base64. */
 static int query_read(const char *repo_path, const char *sql, const char *const *args, int nargs,
                       char **out_text, char **why, int app) {
     sqlite3 *db = read_open(repo_path, app);
@@ -1182,7 +1205,7 @@ static int query_read(const char *repo_path, const char *sql, const char *const 
             }
             const unsigned char *text = sqlite3_column_text(stmt, i);
             if (text != NULL &&
-                query_buf_append(&buf, &len, &cap, (const char *)text, strlen((const char *)text)) != 0) {
+                query_buf_append_text(&buf, &len, &cap, (const char *)text, sqlite3_column_bytes(stmt, i)) != 0) {
                 failed = 1;
                 break;
             }
