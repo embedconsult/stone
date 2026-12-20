@@ -911,9 +911,13 @@ enum HostV1 {
         switch (to, title) {
         case let (parent as String, nil):
             guard isHash(parent) else { return error("invalid", "to must be a full lowercase hash") }
+            // A reply can give away a held thread's title in the event and
+            // its hash in the G card (wasm-runtime's W.37 review).
             let rows = FossilQuery.rows(place.path, """
                 SELECT r.uuid FROM forumpost f JOIN blob b ON b.rid=f.fpid JOIN blob r ON r.rid=f.froot
                 WHERE b.uuid=\(FossilQuery.quote(parent))
+                  AND f.fpid NOT IN (SELECT rid FROM private)
+                  AND f.froot NOT IN (SELECT rid FROM private)
                 """)
             guard let root = rows.first?.first, isHash(root) else { return error("not_found", "no forum post \(parent) here") }
             artifact = ConversationArtifact.forumReply(thread: root, inReplyTo: parent, user: place.login, body: text)
