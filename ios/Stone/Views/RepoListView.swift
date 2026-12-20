@@ -17,7 +17,9 @@ struct RepoListView: View {
 
     var body: some View {
         List {
-            if store.repos.isEmpty {
+            if let message = store.folderError {
+                Text(message).foregroundStyle(.red)
+            } else if store.repos.isEmpty {
                 ContentUnavailableView("No Repositories",
                                        systemImage: "shippingbox",
                                        description: Text("Clone a remote Fossil repo or create a new one."))

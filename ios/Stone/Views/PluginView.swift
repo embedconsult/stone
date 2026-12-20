@@ -148,6 +148,7 @@ struct PluginView: View {
 /// until switched on, and only an app that's on opens.
 struct AppsView: View {
     @EnvironmentObject private var store: RepoStore
+    @State private var projectCounts: [String: Int]?
 
     var body: some View {
         List {
@@ -155,10 +156,25 @@ struct AppsView: View {
                 Text("No apps in this build.")
             }
             ForEach(PluginHost.apps) { app in
-                AppRow(app: app, repoHere: PluginHost.context(app, store).home != nil)
+                AppRow(app: app, repoHere: projectCounts.map { $0[app.projectCode] == 1 })
             }
         }
         .navigationTitle("Apps")
+        .task(id: store.repos) {
+            projectCounts = nil
+            let paths = store.repos.map { store.fileURL(for: $0).path }
+            // Match context's single-clone rule without reading files in each row.
+            let counts = await Task.detached {
+                var counts: [String: Int] = [:]
+                for path in paths {
+                    let code = PluginHost.projectCode(path)
+                    if !code.isEmpty { counts[code, default: 0] += 1 }
+                }
+                return counts
+            }.value
+            guard !Task.isCancelled else { return }
+            projectCounts = counts
+        }
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { HangLog.doing("Apps list shown") }
         .onDisappear { HangLog.doing("Apps list left") }
@@ -167,10 +183,10 @@ struct AppsView: View {
 
 private struct AppRow: View {
     let app: PluginHost.App
-    let repoHere: Bool
+    let repoHere: Bool?
     @AppStorage private var on: Bool
 
-    init(app: PluginHost.App, repoHere: Bool) {
+    init(app: PluginHost.App, repoHere: Bool?) {
         self.app = app
         self.repoHere = repoHere
         _on = AppStorage(wrappedValue: false, PluginHost.switchKey(app))
@@ -183,8 +199,12 @@ private struct AppRow: View {
                     Text(app.title).font(.headline)
                     Text("\(app.project), check-in \(String(app.checkin.prefix(10)))")
                         .font(.caption).foregroundStyle(.secondary)
-                    Text(repoHere ? "Its repository is on this phone" : "Its repository isn't on this phone")
-                        .font(.caption).foregroundStyle(.secondary)
+                    if let repoHere {
+                        Text(repoHere ? "Its repository is on this phone" : "Its repository isn't on this phone")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text("Checking repositories…").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
             if on {

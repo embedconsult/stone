@@ -1,22 +1,22 @@
 import Foundation
 
 /// A record of each time Stone stopped answering: the main thread didn't
-/// run a small task within a second. Each entry says when it started, what
+/// run a small task within half a second. Each entry says when it started, what
 /// Stone had been doing just before (sync phases, conversation scans,
 /// reloads, sends), and, when it ends, how long it lasted.
 ///
 /// Why: the maintainer reported the app hanging, and the sync log can't
 /// show it, because that log is written when a sync finishes, not while the
 /// app hangs (stone forum aff1da83ce and 58ad319939, Nov 20). The watchdog
-/// runs on its own thread and appends to a file the moment a hang passes a
-/// second, so the entry is there even if the app is closed while hung.
+/// runs on its own thread and appends to a file the moment a hang passes
+/// half a second, so the entry is there even if the app is closed while hung.
 ///
 /// It only watches while Stone is in front: a suspended app also stops
 /// answering, and that isn't a hang.
 final class HangLog: @unchecked Sendable {
     static let shared = HangLog()
 
-    static let threshold: TimeInterval = 1
+    static let threshold: TimeInterval = 0.5
     private static let recentCount = 8
     private static let keptLines = 400
 
@@ -130,7 +130,10 @@ final class HangLog: @unchecked Sendable {
             let sent = Date()
             DispatchQueue.main.async { answered.signal() }
             if answered.wait(timeout: .now() + Self.threshold) == .success {
-                Thread.sleep(forTimeInterval: 0.5)
+                // A short rest, so a freeze that starts between checks is
+                // still caught: one of 0.6 s or more always is; one between
+                // 0.5 and 0.6 s may not be.
+                Thread.sleep(forTimeInterval: 0.1)
                 continue
             }
             let now = current()
