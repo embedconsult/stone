@@ -1,5 +1,6 @@
 import BackgroundTasks
 import SwiftUI
+import UIKit
 
 /// App entry point. Owns the single `RepoStore` and presents the repo list.
 @main
@@ -55,6 +56,12 @@ struct StoneApp: App {
             // An overlay, not a ZStack sibling: it can never change the
             // layout underneath, so the keyboard still lifts the reply box.
             .overlay { BuildIdentityOverlay() }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                PluginHost.queue.async {
+                    stone_wasm_drop_loaded()
+                    HangLog.doing("Memory warning: dropped the kept app module")
+                }
+            }
             .onChange(of: deepLinkRouter.pending) { _, destination in
                 guard let destination,
                       let repo = store.repos.first(where: { $0.id == destination.repoID })

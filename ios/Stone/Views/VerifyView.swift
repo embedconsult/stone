@@ -1413,6 +1413,8 @@ struct VerifyView: View {
         }
         let context = PluginHost.context(app, store)
         HangLog.doing("Verify This Build: starting four Console requests at once")
+        await Task.detached { stone_wasm_drop_loaded() }.value
+        let before = try? footprint()
         let results = await withTaskGroup(of: WasmRunner.Result.self) { group in
             for _ in 0..<4 {
                 group.addTask {
@@ -1424,12 +1426,18 @@ struct VerifyView: View {
             for await reply in group { replies.append(reply) }
             return replies
         }
+        let after = try? footprint()
         outcome.passed = results.count == 4 && results.allSatisfy { $0.code == 0 && !$0.bytes.isEmpty }
         outcome.detail = results.enumerated().map { index, result in
             let timing = "\(Int(result.queueMS)) ms in line, Fossil read \(Int(result.fossilMS)) ms, loaded in \(Int(result.times.load_ms)) ms, ran in \(Int(result.times.main_ms)) ms"
             let answered = result.code == 0 && !result.bytes.isEmpty
             return "\(index + 1): \(timing)" + (answered ? "" : " (no answer)")
         }.joined(separator: "; ")
+        if let before, let after {
+            outcome.detail += "; footprint \(before / 1_048_576) MB before, \(after / 1_048_576) MB after"
+        } else {
+            outcome.detail += "; memory footprint unavailable"
+        }
         HangLog.doing("Verify This Build: four Console requests finished. \(outcome.detail)")
         return outcome
     }

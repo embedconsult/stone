@@ -125,6 +125,8 @@ enum PluginHost {
     static func switchKey(_ app: App) -> String { "app.on.\(app.name)" }
 
     /// Plugin runs happen here, one at a time, off the main thread.
+    /// Each gets a fresh instance. To limit memory use, only the last
+    /// module stays loaded (about 21 MB for Console).
     static let queue = DispatchQueue(label: "org.beagleboard.stone.plugins")
 
     /// A repo's label for apps (the `projects` call and `repository`
@@ -217,7 +219,8 @@ enum PluginHost {
                 let unmanaged = Unmanaged.passRetained(run)
                 defer { unmanaged.release() }
                 let input = String(decoding: body, as: UTF8.self)
-                var result = WasmRunner.run(module, env: env, input: input, host: answer, context: unmanaged.toOpaque())
+                let key = apps.first { $0.name == context.app }?.sha256
+                var result = WasmRunner.run(module, key: key, env: env, input: input, host: answer, context: unmanaged.toOpaque())
                 result.queueMS = queueMS
                 result.fossilMS = fossilMS
                 continuation.resume(returning: result)

@@ -64,6 +64,18 @@ int stone_wasm_run_hosted_len_timed(const unsigned char *module, unsigned int si
                                     char **out_text, unsigned int *out_len, char **err_text,
                                     struct stone_wasm_times *times);
 
+/* Each request gets a fresh instance. To limit memory (21 MB for Console),
+ * keep only the last loaded module and its bytes. key is the verified
+ * release SHA-256. NULL evicts any kept module and runs once. */
+int stone_wasm_run_hosted_len_keyed(const unsigned char *module, unsigned int size,
+                                    const char *const env[], int envc,
+                                    const char *input, unsigned int input_len,
+                                    stone_wasm_host_fn host, void *context,
+                                    char **out_text, unsigned int *out_len, char **err_text,
+                                    struct stone_wasm_times *times, const char *key);
+
+void stone_wasm_drop_loaded(void);
+
 /* The test module shipped in the app (StoneWasmHello.h): it writes a small
  * CGI response. Sets *size; the bytes are static. */
 const unsigned char *stone_wasm_hello_module(unsigned int *size);
