@@ -62,10 +62,13 @@ fi
 # into each commit message as "FossilOrigin-Name: <hash>". Locally it is the
 # Fossil checkout's own hash.
 FOSSIL_CHECKIN=""
-if [ -n "${CI_COMMIT:-}" ] && command -v git >/dev/null 2>&1; then
-  FOSSIL_CHECKIN="$(git log -1 --format=%B "$CI_COMMIT" 2>/dev/null \
+# Xcode Cloud may not pass CI_COMMIT to build phases (Verify never tagged a
+# cloud build, Dec 24), so a git checkout falls back to HEAD, as BuildCommit does.
+if command -v git >/dev/null 2>&1 && git rev-parse HEAD >/dev/null 2>&1; then
+  FOSSIL_CHECKIN="$(git log -1 --format=%B "${CI_COMMIT:-HEAD}" 2>/dev/null \
     | sed -n 's/^FossilOrigin-Name: *\([0-9a-f]\{40,64\}\).*/\1/p' | head -n 1)"
-elif command -v fossil >/dev/null 2>&1 && fossil info >/dev/null 2>&1; then
+fi
+if [ -z "$FOSSIL_CHECKIN" ] && command -v fossil >/dev/null 2>&1 && fossil info >/dev/null 2>&1; then
   FOSSIL_CHECKIN="$(fossil info 2>/dev/null | awk '/^checkout:/ {print $2}')"
 fi
 if [ -n "$FOSSIL_CHECKIN" ]; then
