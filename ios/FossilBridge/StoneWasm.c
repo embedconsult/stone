@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static pthread_mutex_t stone_wasm_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -148,6 +149,22 @@ int stone_wasm_run_hosted_len(const unsigned char *module, unsigned int size,
                               const char *input, unsigned int input_len,
                               stone_wasm_host_fn host, void *context,
                               char **out_text, unsigned int *out_len, char **err_text) {
+    return stone_wasm_run_hosted_len_timed(module, size, env, envc, input, input_len, host, context,
+                                           out_text, out_len, err_text, NULL);
+}
+
+static double monotonic_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * 1000.0 + now.tv_nsec / 1e6;
+}
+
+int stone_wasm_run_hosted_len_timed(const unsigned char *module, unsigned int size,
+                                    const char *const env[], int envc,
+                                    const char *input, unsigned int input_len,
+                                    stone_wasm_host_fn host, void *context,
+                                    char **out_text, unsigned int *out_len, char **err_text,
+                                    struct stone_wasm_times *times) {
     char error[256] = "";
     int code = -1;
     int in_fd = -1, out_fd = -1, err_fd = -1;
@@ -158,7 +175,10 @@ int stone_wasm_run_hosted_len(const unsigned char *module, unsigned int size,
     if (out_len) *out_len = 0;
     *err_text = NULL;
 
+    if (times) *times = (struct stone_wasm_times){0};
+    double start = monotonic_ms();
     pthread_mutex_lock(&stone_wasm_lock);
+    if (times) times->lock_ms = monotonic_ms() - start;
     if (!stone_wasm_ready) {
         RuntimeInitArgs args;
         memset(&args, 0, sizeof args);
@@ -199,7 +219,9 @@ int stone_wasm_run_hosted_len(const unsigned char *module, unsigned int size,
     bytes = malloc(size);
     if (!bytes) goto done;
     memcpy(bytes, module, size);
+    start = monotonic_ms();
     loaded = wasm_runtime_load(bytes, size, error, sizeof error);
+    if (times) times->load_ms = monotonic_ms() - start;
     if (!loaded) goto done;
 
     /* WASI closes the descriptors it's given, so it gets duplicates; the
@@ -207,10 +229,15 @@ int stone_wasm_run_hosted_len(const unsigned char *module, unsigned int size,
     char *argv[] = { "module" };
     wasm_runtime_set_wasi_args_ex(loaded, NULL, 0, NULL, 0, (const char **)env, (uint32_t)envc,
                                   argv, 1, dup(in_fd), dup(out_fd), dup(err_fd));
+    start = monotonic_ms();
     instance = wasm_runtime_instantiate(loaded, 1024 * 1024, 0, error, sizeof error);
+    if (times) times->instantiate_ms = monotonic_ms() - start;
     if (!instance) goto done;
 
-    if (wasm_application_execute_main(instance, 0, NULL)) {
+    start = monotonic_ms();
+    int executed = wasm_application_execute_main(instance, 0, NULL);
+    if (times) times->main_ms = monotonic_ms() - start;
+    if (executed) {
         code = (int)wasm_runtime_get_wasi_exit_code(instance);
     } else {
         const char *exception = wasm_runtime_get_exception(instance);

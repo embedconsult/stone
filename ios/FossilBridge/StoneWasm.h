@@ -51,6 +51,19 @@ int stone_wasm_run_hosted_len(const unsigned char *module, unsigned int size,
                               stone_wasm_host_fn host, void *context,
                               char **out_text, unsigned int *out_len, char **err_text);
 
+/* Per-call monotonic milliseconds. Skipped stages stay zero. */
+struct stone_wasm_times {
+    double lock_ms, load_ms, instantiate_ms, main_ms;
+};
+
+/* As stone_wasm_run_hosted_len, with optional caller-owned timings. */
+int stone_wasm_run_hosted_len_timed(const unsigned char *module, unsigned int size,
+                                    const char *const env[], int envc,
+                                    const char *input, unsigned int input_len,
+                                    stone_wasm_host_fn host, void *context,
+                                    char **out_text, unsigned int *out_len, char **err_text,
+                                    struct stone_wasm_times *times);
+
 /* The test module shipped in the app (StoneWasmHello.h): it writes a small
  * CGI response. Sets *size; the bytes are static. */
 const unsigned char *stone_wasm_hello_module(unsigned int *size);

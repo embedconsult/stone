@@ -12,6 +12,10 @@ enum WasmRunner {
         /// Lab's compiler.wasm starts "\0asm"), which `output`, as text,
         /// can't carry. PluginSchemeHandler.response serves these.
         let bytes: Data
+        var times = stone_wasm_times()
+        var queueMS = 0.0
+        /// PluginHost.run's read of the login's capabilities from Fossil.
+        var fossilMS = 0.0
 
         init(code: Int32, output: String, error: String, bytes: Data? = nil) {
             self.code = code
@@ -46,11 +50,12 @@ enum WasmRunner {
         var out: UnsafeMutablePointer<CChar>?
         var outLength: UInt32 = 0
         var err: UnsafeMutablePointer<CChar>?
+        var times = stone_wasm_times()
         let code = module.withUnsafeBufferPointer { moduleBytes in
             pointers.withUnsafeBufferPointer { envp in
                 input.withCString { inputChars in
-                    stone_wasm_run_hosted_len(moduleBytes.baseAddress, UInt32(module.count), envp.baseAddress, Int32(env.count),
-                                              inputChars, UInt32(input.utf8.count), host, context, &out, &outLength, &err)
+                    stone_wasm_run_hosted_len_timed(moduleBytes.baseAddress, UInt32(module.count), envp.baseAddress, Int32(env.count),
+                                              inputChars, UInt32(input.utf8.count), host, context, &out, &outLength, &err, &times)
                 }
             }
         }
@@ -59,7 +64,9 @@ enum WasmRunner {
         let error = err.map { String(cString: $0) } ?? ""
         free(out)
         free(err)
-        return Result(code: code, output: output, error: error, bytes: bytes)
+        var result = Result(code: code, output: output, error: error, bytes: bytes)
+        result.times = times
+        return result
     }
 }
 

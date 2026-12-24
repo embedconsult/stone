@@ -352,6 +352,7 @@ struct VerifyView: View {
         session.auto.append(ocxMessagesAgree())
         session.auto.append(await chatReadAnswers())
         session.auto.append(contentsOf: await appsRun())
+        session.auto.append(await fourAppRequests())
         session.auto.append(contentsOf: await syncsShowTruth())
 
         let settings = await UNUserNotificationCenter.current().notificationSettings()
@@ -1396,6 +1397,41 @@ struct VerifyView: View {
             if finished || request.count >= 65536 { connection.cancel() }
             else { Self.serveVerifyRemote(connection, payload: payload, request: request) }
         }
+    }
+
+    @MainActor
+    private func fourAppRequests() async -> VerifyOutcome {
+        var outcome = VerifyOutcome(name: "Four app requests at once: time in line and loading")
+        guard let app = PluginHost.apps.first(where: { $0.name == "console" }) else {
+            outcome.detail = "Skipped because Console isn't bundled in this build"
+            return outcome
+        }
+        guard let module = PluginHost.module(app) else {
+            outcome.passed = false
+            outcome.detail = "Console's app.wasm doesn't match release.txt's sha256"
+            return outcome
+        }
+        let context = PluginHost.context(app, store)
+        HangLog.doing("Verify This Build: starting four Console requests at once")
+        let results = await withTaskGroup(of: WasmRunner.Result.self) { group in
+            for _ in 0..<4 {
+                group.addTask {
+                    await PluginHost.run(module, context, method: "GET", path: "/", query: "",
+                                         body: Data(), contentType: "")
+                }
+            }
+            var replies: [WasmRunner.Result] = []
+            for await reply in group { replies.append(reply) }
+            return replies
+        }
+        outcome.passed = results.count == 4 && results.allSatisfy { $0.code == 0 && !$0.bytes.isEmpty }
+        outcome.detail = results.enumerated().map { index, result in
+            let timing = "\(Int(result.queueMS)) ms in line, Fossil read \(Int(result.fossilMS)) ms, loaded in \(Int(result.times.load_ms)) ms, ran in \(Int(result.times.main_ms)) ms"
+            let answered = result.code == 0 && !result.bytes.isEmpty
+            return "\(index + 1): \(timing)" + (answered ? "" : " (no answer)")
+        }.joined(separator: "; ")
+        HangLog.doing("Verify This Build: four Console requests finished. \(outcome.detail)")
+        return outcome
     }
 
     /// Hand check 11's question, made automatic for every bundled app: its

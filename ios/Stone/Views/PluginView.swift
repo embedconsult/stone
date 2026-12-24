@@ -465,6 +465,10 @@ final class PluginSchemeHandler: NSObject, WKURLSchemeHandler, ObservableObject 
                 result = await PluginHost.run(module, context, method: method, path: url.path, query: url.query ?? "",
                                               body: body, contentType: type, ownPage: ownPage)
             }
+            let times = result.times
+            HangLog.doing("\(context.app) \(method) \(url.path): \(Int(result.queueMS)) ms in line, "
+                          + "Fossil read \(Int(result.fossilMS)) ms, Wasm lock \(Int(times.lock_ms)) ms, loaded in \(Int(times.load_ms)) ms, "
+                          + "created instance in \(Int(times.instantiate_ms)) ms, ran in \(Int(times.main_ms)) ms")
             guard !stopped.contains(id) else { return }
             let (status, headers, page) = Self.response(result, json: fetched, request: "\(method) \(url.path)")
             if status >= 500 {

@@ -206,16 +206,21 @@ enum PluginHost {
     /// 0008865ba1: Stone always said PATH_INFO=/ before).
     static func run(_ module: [UInt8], _ context: Context, method: String, path: String = "/", query: String,
                     body: Data, contentType: String, ownPage: Bool = false) async -> WasmRunner.Result {
-        await withCheckedContinuation { continuation in
+        let queued = DispatchTime.now().uptimeNanoseconds
+        return await withCheckedContinuation { continuation in
             queue.async {
+                let queueMS = Double(DispatchTime.now().uptimeNanoseconds - queued) / 1e6
                 let env = environment(context, method: method, path: path, query: query, body: body, contentType: contentType)
+                let fossilMS = Double(DispatchTime.now().uptimeNanoseconds - queued) / 1e6 - queueMS
                 let run = Context(home: context.home, others: context.others, writable: method == "POST" && ownPage,
                                   app: context.app)
                 let unmanaged = Unmanaged.passRetained(run)
                 defer { unmanaged.release() }
                 let input = String(decoding: body, as: UTF8.self)
-                continuation.resume(returning: WasmRunner.run(module, env: env, input: input,
-                                                              host: answer, context: unmanaged.toOpaque()))
+                var result = WasmRunner.run(module, env: env, input: input, host: answer, context: unmanaged.toOpaque())
+                result.queueMS = queueMS
+                result.fossilMS = fossilMS
+                continuation.resume(returning: result)
             }
         }
     }
