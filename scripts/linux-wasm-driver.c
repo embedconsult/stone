@@ -67,6 +67,19 @@ int main(int argc, char **argv) {
         free(out);
         free(err);
     }
+    /* The same key with a different size must load again, not reuse. */
+    {
+        char *out, *err;
+        struct stone_wasm_times times;
+        int code = stone_wasm_run_hosted_len_keyed(counter, size - 1, NULL, 0, "", 0, NULL, NULL,
+                                                   &out, NULL, &err, &times, "counter");
+        if (code != -1 || times.load_ms <= 0) {
+            fprintf(stderr, "truncated counter under the kept key: exit %d, load %g ms\n", code, times.load_ms);
+            return 1;
+        }
+        free(out);
+        free(err);
+    }
     stone_wasm_drop_loaded();
     puts("PASS: fresh counter on every instance, including after a trap");
     return 0;

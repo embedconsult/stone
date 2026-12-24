@@ -163,6 +163,8 @@ static double monotonic_ms(void) {
 static wasm_module_t kept_module;
 static unsigned char *kept_bytes;
 static char *kept_key;
+/* Reuse also needs the same size: a wrong key with other bytes reloads. */
+static unsigned int kept_size;
 
 static void drop_loaded_locked(void) {
     if (kept_module) wasm_runtime_unload(kept_module);
@@ -171,6 +173,7 @@ static void drop_loaded_locked(void) {
     kept_module = NULL;
     kept_bytes = NULL;
     kept_key = NULL;
+    kept_size = 0;
 }
 
 void stone_wasm_drop_loaded(void) {
@@ -245,7 +248,7 @@ int stone_wasm_run_hosted_len_keyed(const unsigned char *module, unsigned int si
     }
     lseek(in_fd, 0, SEEK_SET);
 
-    if (key && kept_key && strcmp(key, kept_key) == 0) {
+    if (key && kept_key && size == kept_size && strcmp(key, kept_key) == 0) {
         loaded = kept_module;
     } else {
         drop_loaded_locked();
@@ -262,6 +265,7 @@ int stone_wasm_run_hosted_len_keyed(const unsigned char *module, unsigned int si
         if (kept_key) {
             kept_module = loaded;
             kept_bytes = bytes;
+            kept_size = size;
             bytes = NULL;
         }
     }
