@@ -57,3 +57,7 @@ One line per gap: what it is, why it's there, and the review or post that found 
 ## Build tests (Dec 19)
 
 - RealSyncTests (ios/StoneTests/RealSyncTests.swift) clone https://ollama.openbeagle.org/stone-media live from Xcode Cloud, so a network or server fault fails Test - iOS. How it shows: the test fails at its setup clone (cloneTestRepo) with Fossil's "SSL: cannot connect to host ollama.openbeagle.org:443 (Connection reset by peer)" or another "cannot connect" line, then "server returned an error - clone aborted". That's before the test's own check runs. A real sync fault fails at the test's own assertions instead ("a real sync did not succeed", "a refused connection …"). First seen Dec 19 at about 5:04 PM on trunk c60ccb6275 (GitHub 0e76e50d1f): one reset during a busy minute on the server; the other real-sync test passed. If it recurs on the next build, The One Place sends OCX dev the time window. §5
+
+## App runs (Dec 24)
+
+- PluginHost.run looks up the kept-module key (the release SHA-256) by the app's name, separately from the module bytes it is handed. Every caller today passes PluginHost.module(app) bytes, which are checked against that same SHA-256, and a size check guards reuse. But a future caller passing other bytes under an app's name would rely on the size check alone. When run() is next touched, take the key from the same place as the bytes. Found by The One Place in review of wasm-load-once 5360aa988d. §5

@@ -35,8 +35,13 @@ def driver(name, objects, flags)
 end
 driver("linux-wasm-driver", objects, flags)
 
+counter_module = "#{WORK}/stone-wasm-counter.wasm"
+abort "compile failed: stone-wasm-counter.c" unless Process.run("clang", ["--target=wasm32", "-nostdlib", "-O2",
+  "-Wl,--export=_start", "-Wl,--allow-undefined", "scripts/stone-wasm-counter.c", "-o", counter_module],
+  output: STDOUT, error: STDERR).success?
+
 captured = IO::Memory.new
-status = Process.run("#{WORK}/linux-wasm-driver", output: captured, error: STDERR)
+status = Process.run("#{WORK}/linux-wasm-driver", [counter_module], output: captured, error: STDERR)
 text = captured.to_s
 puts text
 ok = status.success? && text.scan("exit 0").size == 3 &&
